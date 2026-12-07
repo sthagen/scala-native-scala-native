@@ -32,14 +32,19 @@ object Build {
   lazy val compilerPlugins: List[MultiScalaProject] =  List(nscPlugin, junitPlugin)
   lazy val sbtPlugins: List[MultiScalaProject] = List(sbtScalaNative)
   lazy val noCrossProjects: List[Project] = List(javalibintf)
-  lazy val publishedMultiScalaProjects = compilerPlugins ++ sbtPlugins ++ List(
-    nir, util, tools,
-    nirJVM, utilJVM, toolsJVM,
+  // Libraries used by Scala Native applications
+  lazy val runtimeMultiScalaProjects = List(
     nativelib, clib, posixlib, windowslib,
     auxlib, javalib, scalalib, scala3lib,
-    testInterface, testInterfaceSbtDefs, testRunner,
+    testInterface, testInterfaceSbtDefs,
     junitRuntime
   )
+  lazy val publishedMultiScalaProjects =
+    compilerPlugins ++ sbtPlugins ++ runtimeMultiScalaProjects ++ List(
+      nir, util, tools,
+      nirJVM, utilJVM, toolsJVM,
+      testRunner
+    )
   lazy val testMultiScalaProjects = List(
       javalibExtDummies,
       testingCompiler,
@@ -261,8 +266,7 @@ object Build {
     .dependsOn(utilJVM)
 
   private val scalalibProjectSelect: Map[String, Map[String, String]] = Map(
-    "3" -> Map("scalalib" -> "scala3lib"),
-    "3-next" -> Map("scalalib" -> "scala3lib")
+    "3" -> Map("scalalib" -> "scala3lib")
   )
 
   lazy val tools = MultiScalaProject("tools", platform = MultiScalaProject.Native, idNoSuffix = true)
@@ -409,10 +413,7 @@ object Build {
     "sbtScalaNative",
     base = Some(file("sbt-scala-native")),
     crossVersions = Some(
-      Map(
-        "2.12" -> Seq(ScalaVersions.sbt10ScalaVersion),
-        "3" -> Seq(ScalaVersions.sbt2ScalaVersion)
-      )
+      ScalaVersions.sbtScalaVersions.map { case (k, v) => k -> Seq(v) }
     )
   )
     .enablePlugins(ScriptedPlugin)
@@ -429,23 +430,63 @@ object Build {
     }
     .settings(
       sbtTestDirectory := (ThisBuild / baseDirectory).value / "scripted-tests",
-      // publish the other projects before running scripted tests.
-      scriptedDependencies := {
+      scriptedLaunchOpts += "-Dexternal.threads.results.dir=" +
+        ((ThisBuild / baseDirectory).value / "target" / "external-thread-results").getAbsolutePath,
+      // Refresh fixture sources even when sbt's task cache is warm.
+      scriptedDependencies := Def.uncached {
         import sbt.io.{IO, CopyOptions}
         val replaceExisting = CopyOptions().withOverwrite(true)
-        // Synchronize SocketHelpers used in java-net-socket test
-        // Each scripted test creates its own environment in tmp directory
-        // which does not allow us to define external sources in script build
-        IO.copyFile(
-          ((javalib.v2_12 / Compile / scalaSource).value / "java/net/SocketHelpers.scala"),
-          (sbtTestDirectory.value / "run/java-net-socket/SocketHelpers.scala"),
-          replaceExisting
+        def copy(source: File, destination: File): Unit =
+          IO.copyFile(source, destination, replaceExisting)
+
+        val sourceTests = sbtTestDirectory.value
+        // Scripted runs each fixture in isolation, so shared sources must be copied in.
+        copy(
+          (javalib.v2_12 / Compile / scalaSource).value / "java/net/SocketHelpers.scala",
+          sourceTests / "platform-specific/java-net-socket/SocketHelpers.scala"
         )
+        Seq("java-io-file-1", "java-io-file-2").foreach { fixture =>
+          val name = "JavaIoFilePermissionCleanup.scala"
+          val platformTests = sourceTests / "platform-specific"
+          copy(platformTests / name, platformTests / fixture / "project" / name)
+        }
+        val externalThreads = sourceTests / "platform-specific"
+        val runtimeSources = externalThreads / "external-threads-runtime/src"
+        copy(
+          (nativelib.v2_12 / Compile / resourceDirectory).value / "scala-native/externalThreads.h",
+          runtimeSources / "main/resources/scala-native/externalThreads.h"
+        )
+        Seq("main/native", "main/resources/scala-native").foreach { directory =>
+          copy(
+            externalThreads / "external-thread-platform.h",
+            runtimeSources / directory / "external-thread-platform.h"
+          )
+        }
+        copy(externalThreads / "external-thread-host.h", runtimeSources / "main/native/external-thread-host.h")
+        // Hosts include the public header as shipped
+        copy(
+          (nativelib.v2_12 / Compile / resourceDirectory).value / "scala-native/exceptions.h",
+          runtimeSources / "main/native/exceptions.h"
+        )
+
+        Seq("runtime", "shared-library").foreach { name =>
+          val fixture = externalThreads / s"external-threads-$name"
+          (externalThreads * "ExternalThread*.scala").get().foreach { source =>
+            copy(source, fixture / "project" / source.getName)
+          }
+          if (name != "runtime") {
+            val sources = fixture / "src"
+            IO.delete(sources)
+            (runtimeSources ** "*").get().filter(_.isFile).foreach { source =>
+              copy(source, sources / IO.relativize(runtimeSources, source).get)
+            }
+          }
+        }
         locally {
-          val crossVersionCompatDir = sbtTestDirectory.value / "scala3" / "cross-version-compat"
+          val crossVersionCompatDir = sourceTests / "build" / "scala3-cross-version-compat"
           val buildTemplate = crossVersionCompatDir / "build.sbt.template"
           val buildSbt = crossVersionCompatDir / "build.sbt"
-          IO.copyFile(buildTemplate, buildSbt, replaceExisting)
+          copy(buildTemplate, buildSbt)
           sbtBinaryVersion.value match {
             case "2" =>
               val patchedBuild = IO
@@ -578,11 +619,11 @@ object Build {
                       .stripPrefix("2.12.")
                       .takeWhile(_.isDigit)
                       .toInt >= 13 =>
-                  List("-Xfatal-warnings")
+                  List("-Werror")
               }
             }
           )
-        case "3" | "3-next" =>
+        case "3" =>
           _.settings(
             Compile / sources := {
               if (usesSelfContainedStdlib(scalaVersion.value)) (Compile / sources).value
@@ -702,7 +743,7 @@ object Build {
             noPublishSettings
           )
 
-        case version @ ("3" | "3-next") =>
+        case version @ "3" =>
           _.settings(
             commonScalalibSettings("scala3-library_3"),
             scalacOptions ++= Seq(
@@ -834,7 +875,7 @@ object Build {
       .settings(
         noPublishSettings,
         testsCommonSettings,
-        sharedTestSource(withDenylist = true),
+        sharedTestSource(withDenylist = false),
         javaVersionSharedTestSources,
         VarHandleTestSources.settings,
         Test / fork := true,
@@ -849,7 +890,11 @@ object Build {
       .settings(
         // Setting only used to ensure that compiler does not crash when reporting deprecated options
         scalacOptions += "-P:scalanative:mapSourceURI:path->unused",
-        scalacOptions --= Seq("-Xfatal-warnings", "-Werror"),
+        // Scala 2 cannot filter the warning for the deprecated option above
+        scalacOptions --= {
+          if (scalaVersion.value.startsWith("2.")) Seq("-Werror")
+          else Nil
+        },
         nativeConfig ~= {
           _.withLinkStubs(true)
         },
@@ -885,6 +930,62 @@ object Build {
       .withNativeCompilerPlugin
       .withScalaStandardLibrary
       .dependsOn(javalib, testInterface % "test", junitRuntime % "test")
+
+// Benchmarks ------------------------------------------------------------
+  /** JMH benchmarks of the Scala Native runtime, Scala 3 only, run with scala-microbench-harness (SMH) through
+   *  `Benchmarks.scala`. Native, the default row, links against the runtime built here; the JVM row is for reference.
+   */
+  // sbt "benchmarks/run -l"
+  // sbt "benchmarks/run Exceptions -wi 3 -i 5 -f 1"
+  // sbt "benchmarksJVM/run Exceptions -wi 3 -i 5 -f 1"
+  //
+  // TODO: replace the manual setup (SMH library dependency and the suite list
+  // in Benchmarks.scala) with the sbt-microbench plugin once the build is
+  // updated to sbt 2.1.2, which contains the fix for the Windows issues.
+  lazy val benchmarks = {
+    val scalaVersion = ScalaVersions.scala3
+    projectMatrix
+      .in(file("benchmarks"))
+      .defaultAxes(
+        VirtualAxis.native,
+        VirtualAxis.scalaABIVersion(scalaVersion)
+      )
+      .settings(
+        commonSettings,
+        noPublishSettings,
+        noJavaReleaseSettings(Compile),
+        // Built against the published runtime, use the local one instead
+        libraryDependencies += ("io.github.wojciechmazur" %% "microbench" % "1.0.1")
+          .excludeAll(ExclusionRule(organization = "org.scala-native"))
+      )
+      .nativePlatform(
+        Seq(scalaVersion),
+        Nil,
+        (_: Project)
+          .enablePlugins(MyScalaNativePlugin)
+          .dependsOn(
+            nscPlugin.forBinaryVersion("3") % "plugin",
+            scala3lib.forBinaryVersion("3"),
+            javalib.forBinaryVersion("3"),
+            testInterface.forBinaryVersion("3")
+          )
+          .settings(
+            nativeConfig ~= {
+              _.withMode(Mode.releaseFull).withMultithreading(true)
+            }
+          )
+      )
+      // SMH forks fresh JVMs from the class path of the running one
+      .jvmPlatform(
+        Seq(scalaVersion),
+        Nil,
+        (_: Project).settings(
+          run / fork := true,
+          // JMH 1.37 uses sun.misc.Unsafe, deprecated with warnings since JDK 23
+          run / javaOptions += "--sun-misc-unsafe-memory-access=allow"
+        )
+      )
+  }
 
 // Testing infrastructure ------------------------------------------------
   lazy val testingCompilerInterface =
@@ -1010,7 +1111,7 @@ object Build {
     MultiScalaProject("scalaPartest", base = "scala-partest")
       .settings(
         scalacOptions --= Seq(
-          "-Xfatal-warnings"
+          "-Werror"
         ),
         // Not cross-compiled to Scala 3 yet
         bspEnabled := ideScalaVersion.startsWith("2."),
@@ -1164,7 +1265,7 @@ object Build {
         Seq("-Wconf:cat=deprecation:s")
       },
       scalacOptions --= Seq(
-        "-Xfatal-warnings",
+        "-Werror",
         "-Xsource:3"
       ),
       // No control over sources
@@ -1230,7 +1331,7 @@ object Build {
     def withScalaStandardLibrary: MultiScalaProject = {
       project.mapBinaryVersions {
         case v @ ("2.12" | "2.13") => _.dependsOn(scalalib.forBinaryVersion(v))
-        case v @ ("3" | "3-next")  => _.dependsOn(scala3lib.forBinaryVersion(v))
+        case v @ "3"               => _.dependsOn(scala3lib.forBinaryVersion(v))
       }
     }
 
@@ -1251,7 +1352,7 @@ object Build {
             Test / scalacOptions += Def.taskDyn {
               val pluginProject = junitPlugin.forBinaryVersion(version)
               (pluginProject / Compile / packageBin).map { jar =>
-                s"-Xplugin:${fileConverter.value.toPath(jar).toAbsolutePath}"
+                s"-Xplugin:${jar.id}"
               }
             }.value
           )
@@ -1290,9 +1391,10 @@ object Build {
                 buildInfoOptions += BuildInfoOption.PackagePrivate
               )
             case Test =>
+              // Keys may depend on the native libraries, compiling the main sources must not evaluate them
               Def.settings(
-                (Test / managedSources) ++= (Compile / buildInfo).value,
-                (Compile / managedSources) --= (Compile / buildInfo).value
+                BuildInfoPlugin.buildInfoScopedSettings(Test),
+                Compile / buildInfo := Def.uncached(Seq.empty[File])
               )
           }
         )

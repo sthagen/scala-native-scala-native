@@ -2,6 +2,8 @@ package org.scalanative.testsuite.utils
 
 // See also the scala.scalanative.runtime.Platform package.
 
+import java.nio.file.{Files => JFiles, Path}
+
 import scala.scalanative.buildinfo.ScalaNativeBuildInfo
 import scala.scalanative.runtime
 
@@ -38,12 +40,57 @@ object Platform {
   final val isOpenBSD = runtime.Platform.isOpenBSD()
   final val isNetBSD = runtime.Platform.isNetBSD()
   final val isLinux = runtime.Platform.isLinux()
+  final val isAndroid = scala.scalanative.meta.LinktimeInfo.isAndroid
   final val isMacOs = runtime.Platform.isMac()
+  // Any of Apple platforms, isMacOs is true only for macOS
+  final val isApple = runtime.Platform.isApple()
+  // iOS, tvOS, watchOS, visionOS: sandboxed, with a reduced C library
+  final val isAppleEmbedded = isApple && !isMacOs
+  final val isAppleSimulator =
+    scala.scalanative.meta.LinktimeInfo.isAppleSimulator
   final val isWindows = runtime.Platform.isWindows()
+
+  /** True when the current process can create symbolic links. */
+  lazy val canCreateSymbolicLinks: Boolean =
+    probeCanCreateSymbolicLinks(isWindows)
+
+  private def probeCanCreateSymbolicLinks(isWindows: Boolean): Boolean = {
+    if (!isWindows) true
+    else {
+      var dir: Path = null
+      try {
+        dir = JFiles.createTempDirectory("scala-native-symlink-probe-")
+        val target = dir.resolve("target")
+        val link = dir.resolve("link")
+        JFiles.createFile(target)
+        JFiles.createSymbolicLink(link, target)
+        JFiles.isSymbolicLink(link)
+      } catch {
+        case _: Exception => false
+      } finally {
+        if (dir != null) {
+          try {
+            JFiles.deleteIfExists(dir.resolve("link"))
+            JFiles.deleteIfExists(dir.resolve("target"))
+            JFiles.deleteIfExists(dir)
+          } catch {
+            case _: Exception => ()
+          }
+        }
+      }
+    }
+  }
 
   final val isArm64 = runtime.PlatformExt.isArm64
   final val is32BitPlatform =
     scala.scalanative.meta.LinktimeInfo.is32BitPlatform
+  // Only the i386 System V ABI aligns 64-bit primitives to 4 bytes
+  final val alignmentOf64BitPrimitives = {
+    import scala.scalanative.meta.LinktimeInfo
+    if (LinktimeInfo.is32BitPlatform && LinktimeInfo.target.arch == "i386" &&
+        !LinktimeInfo.isWindows) 4
+    else 8
+  }
   final val asanEnabled = scala.scalanative.meta.LinktimeInfo.asanEnabled
 
   /* Scala Native has problem sending C signals on Apple arm64 hardware.
@@ -66,4 +113,7 @@ object Platform {
 
   final val isWeakReferenceSupported =
     scala.scalanative.meta.LinktimeInfo.isWeakReferenceSupported
+
+  // Scala Native has no settable default locale.
+  def withDefaultLocale[T](languageTag: String)(body: => T): T = body
 }

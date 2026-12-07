@@ -2,10 +2,12 @@
 #define IMMIX_STATS_H
 
 #include "Constants.h"
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <time.h>
 #include "shared/Time.h"
+#include "shared/GCConfig.h"
 
 #define MUTATOR_THREAD_ID -1
 
@@ -13,7 +15,7 @@
 #define ENABLE_GC_STATS_BATCHES
 #endif
 
-#ifdef ENABLE_GC_STATS_BATCHES
+#if defined(ENABLE_GC_STATS_BATCHES) || SCALANATIVE_GC_CONFIG_STATS_ENABLED
 #define ENABLE_GC_STATS
 #endif
 
@@ -38,7 +40,11 @@ typedef enum {
     mark_waiting = 0xA,
     nullify_waiting = 0xB,
     // any synchronization on common concurrent data structures
-    event_sync = 0xC
+    event_sync = 0xC,
+    // from the collection request until all other mutators are stopped
+    event_stop_mutators = 0xD,
+    // waiting for the previous concurrent sweep before marking
+    event_wait_sweep = 0xE
 } eventType;
 
 typedef struct {
@@ -54,7 +60,8 @@ typedef struct {
     uint64_t packet_waiting_end_ns;
 } Stats;
 
-void Stats_Init(Stats *stats, const char *statsFile, int8_t gc_thread);
+// False if the file could not be opened, the stats must not be used then.
+bool Stats_Init(Stats *stats, const char *statsFile, int8_t gc_thread);
 void Stats_RecordEvent(Stats *stats, eventType eType, uint64_t start_ns,
                        uint64_t end_ns);
 void Stats_OnExit(Stats *stats);

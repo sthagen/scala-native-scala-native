@@ -11,6 +11,7 @@ import java.nio.file.attribute.PosixFilePermission._
 import java.nio.file.attribute._
 import java.util.WindowsHelperMethods._
 import java.util._
+import java.util.concurrent.ThreadLocalRandom
 import java.util.function.{BiPredicate, Consumer, Supplier}
 import java.util.stream.{Stream, StreamSupport}
 import java.{lang => jl}
@@ -440,29 +441,30 @@ object Files {
       dir
     }
 
-  def createDirectory(dir: Path, attrs: Array[FileAttribute[_]]): Path =
+  def createDirectory(dir: Path, attrs: Array[FileAttribute[_]]): Path = {
+    val mode = creationMode(attrs, default = 0x1ff) // 0777
     if (exists(dir, Array.empty))
       throw new FileAlreadyExistsException(dir.toString)
     else
-      tryMkdir(dir) match {
+      tryMkdir(dir, mode) match {
         case None =>
-          setAttributes(dir, attrs)
           dir
         case Some(_) if exists(dir, Array.empty) =>
           throw new FileAlreadyExistsException(dir.toString)
         case Some(failure) =>
           throw failure
       }
+  }
 
   // File.mkdir does not keep errno: Zone cleanup can clear it. Make the
   // directory here and turn the syscall's own error into an IOException
-  // that names the path. 0777 matches java.io.File.mkdir.
-  private def tryMkdir(dir: Path): Option[IOException] =
+  // that names the path.
+  private def tryMkdir(dir: Path, mode: Int): Option[IOException] =
     Zone.acquire { implicit z =>
       val file = dir.toFile()
       if (isWindows) {
         val created = FileApi.CreateDirectoryW(
-          toCWideStringUTF16LE(file.getAbsolutePath()),
+          toWindowsPath(file.getAbsolutePath()),
           securityAttributes = null
         )
         if (created) None
@@ -474,20 +476,74 @@ object Files {
             )
           )
       } else {
-        val mode = Integer.parseInt("777", 8).toUInt
-        if (stat.mkdir(toCString(file.getPath()), mode) == 0) None
+        if (stat.mkdir(toCString(file.getPath()), mode.toUInt) == 0) None
         else Some(UnixException(dir.toString, errno))
       }
     }
 
   def createFile(path: Path, attrs: Array[FileAttribute[_]]): Path = {
-    if (exists(path, Array.empty))
+    val mode = creationMode(attrs, default = 0x1b6) // 0666
+    if (isWindows) {
+      if (exists(path, Array.empty) ||
+          !FileHelpers.createNewFile(path.toString, throwOnError = true))
+        throw new FileAlreadyExistsException(path.toString)
+    } else if (!createNewUnixFile(path.toString, mode))
       throw new FileAlreadyExistsException(path.toString)
-    else if (FileHelpers.createNewFile(path.toString, throwOnError = true)) {
-      setAttributes(path, attrs)
-    }
     path
   }
+
+  /* The mode a file is created with, from its initial attributes; the
+   * process umask still applies. Only POSIX permissions can be set
+   * atomically at creation, any other attribute is rejected up front.
+   */
+  private[java] def creationMode(
+      attrs: Array[FileAttribute[_]],
+      default: Int
+  ): Int = {
+    var mode = default
+    var i = 0
+    while (i < attrs.length) {
+      val attr = attrs(i)
+      val name = attr.name()
+      val isPermissions =
+        if (isWindows) false
+        else name == "posix:permissions" || name == "unix:permissions"
+      if (isPermissions)
+        mode = permissionsToMode(attr.value().asInstanceOf[Set[_]])
+      else
+        throw new UnsupportedOperationException(
+          s"'$name' not supported as initial attribute"
+        )
+      i += 1
+    }
+    mode
+  }
+
+  private def permissionsToMode(perms: Set[_]): Int = {
+    var mode = 0
+    val it = perms.iterator()
+    while (it.hasNext()) {
+      val perm = it.next().asInstanceOf[PosixFilePermission]
+      if (perm == null) throw new NullPointerException()
+      mode |= 0x100 >> perm.ordinal() // OWNER_READ is 0400
+    }
+    mode
+  }
+
+  // false if path already exists
+  private def createNewUnixFile(path: String, mode: Int): Boolean =
+    Zone.acquire { implicit z =>
+      val fd = fcntl.open(
+        toCString(path),
+        fcntl.O_WRONLY | fcntl.O_CREAT | fcntl.O_EXCL,
+        mode.toUInt
+      )
+      if (fd >= 0) {
+        unistd.close(fd)
+        true
+      } else if (errno == EEXIST) false
+      else throw UnixException(path, errno)
+    }
 
   def createLink(link: Path, existing: Path): Path = Zone.acquire {
     implicit z =>
@@ -541,10 +597,15 @@ object Files {
     def tryCreateLink() = Zone.acquire { implicit z =>
       if (isWindows) {
         import WinBaseApiExt._
-        val targetFilename = toCWideStringUTF16LE(target.toString())
-        val linkFilename = toCWideStringUTF16LE(link.toString())
+        val targetFilename =
+          if (target.isAbsolute()) toWindowsPath(target.toString())
+          else toCWideStringUTF16LE(target.toString())
+        val linkFilename = toWindowsPath(link.toString())
+        val resolvedTarget =
+          if (target.isAbsolute()) target
+          else link.toAbsolutePath().getParent().resolve(target)
         val flags =
-          if (isDirectory(target, Array(LinkOption.NOFOLLOW_LINKS)))
+          if (isDirectory(resolvedTarget, Array.empty))
             SYMBOLIC_LINK_FLAG_DIRECTORY
           else SYMBOLIC_LINK_FLAG_FILE
         val created =
@@ -575,10 +636,13 @@ object Files {
       }
     }
 
-    if (exists(link, Array.empty)) {
+    if (attrs.length > 0) {
+      throw new UnsupportedOperationException(
+        "Initial file attributes not supported when creating symbolic link"
+      )
+    } else if (exists(link, Array(LinkOption.NOFOLLOW_LINKS))) {
       throw new FileAlreadyExistsException(target.toString)
     } else if (tryCreateLink()) {
-      setAttributes(link, attrs)
       link
     } else {
       throw new IOException("Cannot create symbolic link")
@@ -590,15 +654,16 @@ object Files {
       prefix: String,
       attrs: Array[FileAttribute[_]]
   ): Path = {
-
+    checkTempNamePart(prefix)
+    val mode = creationMode(attrs, default = 0x1c0) // 0700
     if (!isWindows) {
-      val tempDirPath = FileHelpers.createTempDirectoryUnixImpl(dir, prefix)
-
-      if (attrs.length > 0)
-        setAttributes(tempDirPath, attrs)
-
-      tempDirPath
-
+      createTempUnix(dir.toString, prefix, "") { path =>
+        Zone.acquire { implicit z =>
+          if (stat.mkdir(toCString(path), mode.toUInt) == 0) true
+          else if (errno == EEXIST) false
+          else throw UnixException(path, errno)
+        }
+      }
     } else {
       val p = if (prefix == null) "" else prefix
       val temp = FileHelpers.createTempFile(
@@ -609,11 +674,13 @@ object Files {
         throwOnError = true
       )
       if (temp.delete() && temp.mkdir()) {
-        val tempPath = temp.toPath()
-        setAttributes(tempPath, attrs)
-        tempPath
+        temp.toPath()
       } else {
-        throw new IOException()
+        throw new FileSystemException(
+          temp.toString,
+          null,
+          "Unable to create temporary directory"
+        )
       }
     }
   }
@@ -639,17 +706,53 @@ object Files {
       suffix: String,
       attrs: Array[FileAttribute[_]]
   ): Path = {
+    checkTempNamePart(prefix)
+    checkTempNamePart(suffix)
+    val mode = creationMode(attrs, default = 0x180) // 0600
+    if (!isWindows) {
+      val dirName = if (dir == null) FileHelpers.tempDir else dir.toString
+      val sfx = if (suffix == null) ".tmp" else suffix
+      createTempUnix(dirName, prefix, sfx)(createNewUnixFile(_, mode))
+    } else {
+      val p = if (prefix == null) "" else prefix
+      val temp = FileHelpers.createTempFile(
+        p,
+        suffix,
+        dir,
+        minLength = false,
+        throwOnError = true
+      )
+      temp.toPath()
+    }
+  }
+
+  private def checkTempNamePart(part: String): Unit =
+    if (part != null) {
+      val hasSeparator =
+        if (isWindows) part.indexOf('/') >= 0 || part.indexOf('\\') >= 0
+        else part.indexOf('/') >= 0
+      if (hasSeparator)
+        throw new IllegalArgumentException("Invalid prefix or suffix")
+    }
+
+  /* Picks fresh names in dir until create makes one; create returns false
+   * when the name is already taken.
+   */
+  private def createTempUnix(dir: String, prefix: String, suffix: String)(
+      create: String => Boolean
+  ): Path = {
     val p = if (prefix == null) "" else prefix
-    val temp = FileHelpers.createTempFile(
-      p,
-      suffix,
-      dir,
-      minLength = false,
-      throwOnError = true
-    )
-    val tempPath = temp.toPath()
-    setAttributes(tempPath, attrs)
-    tempPath
+    var result: Path = null
+    var attempts = 0
+    while (result == null) {
+      if (attempts == 100)
+        throw new IOException(s"Unable to create a temporary file in '$dir'")
+      attempts += 1
+      val id = ThreadLocalRandom.current().nextLong() & jl.Long.MAX_VALUE
+      val candidate = Path.of(dir, Array(s"$p$id$suffix"))
+      if (create(candidate.toString)) result = candidate
+    }
+    result
   }
 
   def createTempFile(
@@ -874,26 +977,10 @@ object Files {
        * (circa 2024) operating systems supported by Scala Native describe
        * the same guarantee.
        *
-       * The calls to readdir() here are two uses of result of the same
-       * one opendir() call. Exactly the kind of access pattern which
-       * "must be externally synchronized".
-       *
-       * That "external synchronization" exists in this method but is
-       * not obvious on a quick reading.
-       *
-       * The __essential__ concept that the "trySplit()" method of the
-       * Spliterator for the returned stream is overriden to _never_ split.
-       * No split, no parallel execution of this stream, no conflict.
-       *
-       * The Stream "spliterator" and "iterator" methods are described in
-       * JVM as terminal operations. That is, one should not be able to
-       * obtain more than one. Subsequent attempts will fail.
-       * Both are also described as non-thread safe, only the returned
-       * stream needs to be thread-safe.
-       *
-       * Belt, suspenders, duct tape, and instant glue
-       * "external synchronization" by design rather than runtime
-       * "synchronized" blocks.
+       * readdir() and closedir() on the one DIR are serialized by
+       * synchronizing on this PosixDir, so close() from another thread
+       * waits for an in-flight readdir() and no readdir() starts after it.
+       * The Spliterator never splits, so there is no parallel iteration.
        */
 
       private var posixDirClosed = true
@@ -912,16 +999,6 @@ object Files {
       def get(): Spliterator[T] = {
 
         new Spliterators.AbstractSpliterator[T](Long.MaxValue, 0) {
-          private def appendToStream(
-              cName: CString,
-              action: Consumer[_ >: T]
-          ): Boolean = {
-            val entryPath = dir.resolve(fromCString(cName))
-
-            action.accept(entryPath)
-            true
-          }
-
           /* See Design Note at top of method about serializing access
            * to C's readdir buffer.
            *
@@ -930,65 +1007,148 @@ object Files {
           override def trySplit(): Spliterator[T] = null
 
           def tryAdvance(action: Consumer[_ >: T]): Boolean = {
-            if (posixDirClosed) false // Issue #4431
+            val entryPath = nextEntry()
+            if (entryPath == null) false
             else {
-              val entry = { errno = 0; readdir(posixDir) }
-
-              if (entry == null) {
-                if (errno != 0) {
-                  throw PosixException(dirString, errno)
-                } else { // End of OS directory stream
-                  closeImpl()
-                  false
-                }
-              } else {
-                /* Consume "." and "..", Java does not want to see them.
-                 *
-                 * Those two entries are usually the first two, but that
-                 * is not guaranteed. There are obscure scenarios where
-                 * at least '.' can come later.
-                 *
-                 * This is conceptually a 'stream.filter()' operation but
-                 * with less overhead.
-                 */
-
-                val entryName = entry.d_name // A CString, so byte comparisons
-
-                if (entryName(0) != dot)
-                  appendToStream(entryName, action)
-                else if (entryName(1) == nul)
-                  tryAdvance(action) // past "."
-                else if ((entryName(1) == dot) && (entryName(2) == nul))
-                  tryAdvance(action) // past ".."
-                else
-                  appendToStream(entryName, action) // ".git" or such
-              }
+              action.accept(entryPath)
+              true
             }
           }
         }
       }
 
-      /* Call only while holding dirLock.
+      /* Holds the lock across readdir() so that close() can not release
+       * the DIR while it is in use. Returns null at end of stream.
+       */
+      private def nextEntry(): T = synchronized {
+        var found: T = null
+        while (found == null && !posixDirClosed) { // Issue #4431
+          val entry = { errno = 0; readdir(posixDir) }
+
+          if (entry == null) {
+            if (errno != 0)
+              throw new UncheckedIOException(PosixException(dirString, errno))
+            closeImpl() // End of OS directory stream
+          } else {
+            /* Skip "." and "..", Java does not want to see them.
+             * They are usually the first two entries, but that is not
+             * guaranteed.
+             */
+            val entryName = entry.d_name // A CString, so byte comparisons
+
+            val isDotOrDotDot =
+              entryName(0) == dot &&
+                (entryName(1) == nul ||
+                (entryName(1) == dot && entryName(2) == nul))
+
+            if (!isDotOrDotDot)
+              found = dir.resolve(fromCString(entryName))
+          }
+        }
+        found
+      }
+
+      /* Call only while holding this PosixDir's lock.
        * When closedir() is called more than once, some operating systems
        * set errno to EBADF. Others are not so robust and fail (signal? exit?).
        */
 
       private def closeImpl(): Unit = {
         if (!posixDirClosed) {
-          val err = closedir(posixDir)
-          if (err != 0)
-            throw PosixException(dirString, errno)
-
           posixDirClosed = true
+          if (closedir(posixDir) != 0)
+            throw PosixException(dirString, errno)
         }
       }
 
-      def close(): Unit =
-        closeImpl()
+      def close(): Unit = synchronized { closeImpl() }
     }
 
     val posixDir = new PosixDir(dir, dirString)
     StreamSupport.stream(posixDir, 0, false).onClose(() => posixDir.close())
+  }
+
+  private def windowsList(dir: Path, dirString: String): Stream[Path] = {
+    import scalanative.windows.FileApiOps._
+
+    /* Lazy counterpart of posixList(): one FindFirstFileW/FindNextFileW
+     * entry is read per tryAdvance(). The search handle is released on
+     * exhaustion or when the stream is closed.
+     */
+    final class WindowsDir
+        extends Spliterators.AbstractSpliterator[Path](
+          Long.MaxValue,
+          0
+        ) {
+      private var fileData: Ptr[FileApi.Win32FindDataW] =
+        stdlib
+          .malloc(sizeof[FileApi.Win32FindDataW])
+          .asInstanceOf[Ptr[FileApi.Win32FindDataW]]
+      if (fileData == null) throw new OutOfMemoryError()
+
+      private var searchHandle: HandleApi.Handle = Zone.acquire { implicit z =>
+        val handle =
+          FileApi.FindFirstFileW(toWindowsPath(raw"$dirString\*"), fileData)
+        if (handle == HandleApiExt.INVALID_HANDLE_VALUE) {
+          val err = GetLastError()
+          stdlib.free(fileData)
+          fileData = null
+          throw WindowsException.onPathWithLastEror(dirString, err)
+        }
+        handle
+      }
+
+      // FindFirstFileW has already filled fileData with the first entry.
+      private var hasPendingEntry = true
+
+      override def trySplit(): Spliterator[Path] = null
+
+      def tryAdvance(action: Consumer[_ >: Path]): Boolean = {
+        var found: Path = null
+        synchronized {
+          while (found == null && fileData != null) {
+            if (!hasPendingEntry) {
+              if (FileApi.FindNextFileW(searchHandle, fileData))
+                hasPendingEntry = true
+              else {
+                val err = GetLastError()
+                closeImpl()
+                if (err != ErrorCodes.ERROR_NO_MORE_FILES)
+                  throw new UncheckedIOException(
+                    WindowsException.onPathWithLastEror(dirString, err)
+                  )
+              }
+            }
+            if (hasPendingEntry) {
+              hasPendingEntry = false
+              val name =
+                fromCWideString(fileData.fileName, StandardCharsets.UTF_16LE)
+              if (name != "." && name != "..")
+                found = dir.resolve(name)
+            }
+          }
+        }
+        if (found == null) false
+        else {
+          action.accept(found)
+          true
+        }
+      }
+
+      private def closeImpl(): Unit = if (fileData != null) {
+        FileApi.FindClose(searchHandle)
+        searchHandle = HandleApiExt.INVALID_HANDLE_VALUE
+        stdlib.free(fileData)
+        fileData = null
+      }
+
+      def close(): Unit = synchronized { closeImpl() }
+    }
+
+    val windowsDir = new WindowsDir()
+    StreamSupport
+      .stream(windowsDir, false)
+      .onClose(() => windowsDir.close())
   }
 
   def list(dir: Path): Stream[Path] = {
@@ -1008,9 +1168,7 @@ object Files {
 
     if (!isWindows)
       posixList(dir, dirString) // see comment re: args at top of that method
-    else {
-      Arrays.stream[Path](FileHelpers.list(dirString, (n, _) => dir.resolve(n)))
-    }
+    else windowsList(dir, dirString)
   }
 
   private def mismatchCore(is1: InputStream, is2: InputStream): Long = {
@@ -1252,59 +1410,101 @@ object Files {
       throw new OutOfMemoryError("Required array size too large")
     }
 
-    if (pathSize == 0L) { // SN Issue #I4384, part 1.
+    if (!isWindows) {
+      errno = 0
+      val pathCString = toCString(path.toString)
+      val fd = fcntl.open(pathCString, fcntl.O_RDONLY, 0.toUInt)
+
+      if (fd == -1) {
+        val msg = LibcExt.strError()
+        throw new IOException(s"error opening path '${path}': ${msg}")
+      }
+
+      try readAllBytesUnix(path, fd, pathSize.toInt)
+      finally unistd.close(fd)
+    } else if (pathSize == 0L) { // SN Issue #I4384, part 1.
       Array.empty[Byte]
     } else {
       val len = pathSize.toInt
       val bytes = scala.scalanative.runtime.ByteArray.alloc(len)
 
-      if (isWindows) {
-        val bytesRead = stackalloc[DWord]()
+      val bytesRead = stackalloc[DWord]()
 
-        withFileOpen(
-          path.toString,
-          access = FILE_GENERIC_READ,
-          shareMode = FILE_SHARE_READ
-        ) { handle =>
-          if (!FileApi.ReadFile(
-                handle,
-                bytes.at(0),
-                pathSize.toUInt,
-                bytesRead,
-                null
-              )) {
-            throw WindowsException.onPath(path.toString())
-          }
-        }
-      } else {
-        errno = 0
-        val pathCString = toCString(path.toString)
-        val fd = fcntl.open(pathCString, fcntl.O_RDONLY, 0.toUInt)
-
-        if (fd == -1) {
-          val msg = LibcExt.strError()
-          throw new IOException(s"error opening path '${path}': ${msg}")
-        }
-
-        try {
-          var offset = 0
-          var read = 0
-          while ({
-            read = unistd.read(fd, bytes.at(offset), (len - offset).toUInt);
-            read != -1 && (offset + read) < len
-          }) {
-            offset += read
-          }
-
-          if (read == -1)
-            throw UnixException(path.toString, errno)
-        } finally {
-          unistd.close(fd)
+      withFileOpen(
+        path.toString,
+        access = FILE_GENERIC_READ,
+        shareMode = FILE_SHARE_READ
+      ) { handle =>
+        if (!FileApi.ReadFile(
+              handle,
+              bytes.at(0),
+              pathSize.toUInt,
+              bytesRead,
+              null
+            )) {
+          throw WindowsException.onPath(path.toString())
         }
       }
 
       bytes.asInstanceOf[Array[Byte]]
     }
+  }
+
+  /* The size reported by stat is only a hint: files in /proc report 0,
+   * files in /sys report 4096 while holding less, FIFOs report 0.
+   * Read until read() reports end of file. SN Issue #5238.
+   */
+  private def readAllBytesUnix(
+      path: Path,
+      fd: CInt,
+      sizeHint: Int
+  ): Array[Byte] = {
+    val MaxArraySize = Int.MaxValue - 8
+    val DefaultBufferSize = 8192
+
+    var buf = new Array[Byte](if (sizeHint > 0) sizeHint else DefaultBufferSize)
+    var offset = 0
+    var eof = false
+
+    def readOrThrow(ptr: Ptr[Byte], count: Int): Int = {
+      var read = -1
+      while ({
+        errno = 0
+        read = unistd.read(fd, ptr, count.toUInt).toInt
+        read == -1 && errno == EINTR
+      }) ()
+      if (read == -1) throw UnixException(path.toString, errno)
+      read
+    }
+
+    while (!eof) {
+      if (offset == buf.length) {
+        // Buffer full: probe for more data before growing it, so that
+        // files matching their reported size are not copied.
+        val probe = stackalloc[Byte]()
+        if (readOrThrow(probe, 1) == 0) eof = true
+        else {
+          if (buf.length >= MaxArraySize)
+            throw new OutOfMemoryError("Required array size too large")
+          val newLength = Math
+            .min(
+              MaxArraySize.toLong,
+              Math.max(buf.length * 2L, DefaultBufferSize.toLong)
+            )
+            .toInt
+          buf = Arrays.copyOf(buf, newLength)
+          buf(offset) = !probe
+          offset += 1
+        }
+      } else {
+        val read = readOrThrow(buf.at(offset), buf.length - offset)
+        if (read == 0) eof = true
+        else offset += read
+      }
+    }
+
+    if (offset == buf.length) buf
+    else Arrays.copyOf(buf, offset)
   }
 
   def readAllLines(path: Path): List[String] =
@@ -1392,23 +1592,16 @@ object Files {
         val name = if (isWindows) {
           withFileOpen(
             link.toString,
-            access = FILE_GENERIC_READ
+            access = 0.toUInt,
+            attributes =
+              FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS
           ) { handle =>
-            val bufferSize = FileApiExt.MAX_PATH
+            // Reparse data is at most 16 KiB, including the UTF-16 path.
+            val bufferSize = 16384.toUInt
             val buffer: Ptr[WChar] = alloc[WChar](bufferSize)
-            val pathSize =
-              FileApi.GetFinalPathNameByHandleW(
-                handle,
-                buffer,
-                bufferSize,
-                FileApiExt.FILE_NAME_NORMALIZED
-              )
-            if (pathSize > bufferSize) {
-              throw WindowsException(
-                "Target path size of link was greater then max allowed size"
-              )
-            }
-            fromCWideString(buffer, StandardCharsets.UTF_16LE)
+            if (FileApi.readSymbolicLink(handle, buffer, bufferSize) < 0)
+              throw WindowsException.onPath(link.toString)
+            fromWindowsPath(fromCWideString(buffer, StandardCharsets.UTF_16LE))
           }
         } else {
           val buf: CString = alloc[Byte](limits.PATH_MAX)
@@ -1568,12 +1761,6 @@ object Files {
       options: Array[OpenOption]
   ): Path =
     write(path, lines, StandardCharsets.UTF_8, options)
-
-  private def setAttributes(path: Path, attrs: Array[FileAttribute[_]]): Unit =
-    attrs.map(a => (a.name(), a.value())).toMap.foreach {
-      case (name, value) =>
-        setAttribute(path, name, value.asInstanceOf[AnyRef], Array.empty)
-    }
 
   private val attributesClassesToViews: Map[Class[
     _ <: BasicFileAttributes

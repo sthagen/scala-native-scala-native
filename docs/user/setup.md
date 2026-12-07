@@ -148,7 +148,31 @@ wget https://raw.githubusercontent.com/scala-native/scala-native/main/scripts/sc
 nix-shell scala-native.nix -A clangEnv
 ```
 
-**Windows**
+**Termux (Android)**
+
+*Note 1:* Supported on ARM64 devices running Android 9 (API 28) or later.
+
+Install the required packages in Termux:
+
+``` shell
+pkg install clang openjdk-21 which zlib libandroid-posix-semaphore libandroid-wordexp
+```
+
+Add these settings to your `build.sbt`:
+
+``` scala
+nativeConfig ~= { config =>
+  config
+    .withTargetTriple("aarch64-unknown-linux-android28")
+    .withLinkingOptions(_ ++ Seq("-landroid-posix-semaphore", "-landroid-wordexp"))
+}
+```
+
+*Note 2:* Android's Bionic C library does not provide named POSIX semaphores or word expansion. `libandroid-posix-semaphore` and `libandroid-wordexp` provide these features.
+
+*Note 3:* Bionic does not support POSIX thread cancellation or monetary formatting.
+
+### Windows (x64)
 
 Corporate environments and Windows policies can affect the method used
 to set up your environment. The following procedure involves downloading
@@ -159,19 +183,21 @@ then you can install using your favorite method.
 be substituted as needed or desired and are also mentioned above in the
 installing [sbt](./sbt.md) documentation.
 
-1.  Download and install Visual Studio Community 2019
+1.  Download and install Visual Studio 2022 or newer (Community or
+    Build Tools)
 
 <https://visualstudio.microsoft.com/>
 
 You may install it via the command line if needed.
 
 ``` powershell
-> .\vs_community__<version>.exe
+> .\vs_community.exe
 ```
 
 Select the *Workloads* tab and then *Desktop development with C++*
-checkbox. The defaults are fine. The *C++ Clang tools for Windows* does
-not work so use the next step for details on installing LLVM.
+checkbox. The defaults (the x64 MSVC build tools and a Windows SDK) are
+fine. They provide the linker, the C/C++ runtime and the Windows import
+libraries used by clang.
 
 ```{figure} vs-install.png
 :alt: visual studio install
@@ -183,8 +209,8 @@ Visual Studio install dialog showing options.
 
 <https://github.com/llvm/llvm-project/releases>
 
-Select an *LLVM-16.x-win64.exe* installer or newer. Digital signatures are
-provided.
+Select an `LLVM-<version>-win64.exe` installer (LLVM 16 or newer).
+Digital signatures are provided.
 
 You may also install LLVM via the command line, and if needed, install
 it into your `C:\Users\<login>\AppData\Local` directory. The
@@ -201,5 +227,67 @@ Using the install path above, you would add the following:
 ``` powershell
 C:\Users\<login>\AppData\Local\LLVM\bin
 ```
+
+4.  Check the target of clang
+
+``` powershell
+> clang -dumpmachine
+x86_64-pc-windows-msvc
+```
+
+Scala Native supports only 64-bit Windows targets. The *C++ Clang tools
+for Windows* component of Visual Studio can be used instead of a
+standalone LLVM, but the clang in `VC\Tools\Llvm\bin` (also the one found
+first in a *Developer Command Prompt*) defaults to the 32-bit
+`i686-pc-windows-msvc` target. Prefer the one in `VC\Tools\Llvm\x64\bin`.
+When no `targetTriple` is configured and clang defaults to 32-bit
+Windows, Scala Native builds for the host architecture
+(`x86_64-pc-windows-msvc`) instead. An explicitly configured 32-bit
+Windows target triple is rejected, because Scala Native does not emit the
+`__stdcall` calling convention used by the 32-bit Win32 API.
+
+If you use `java.util.zip`, see [zlib on Windows](#zlib-on-windows).
+
+### Windows on ARM64 (WoA)
+
+Use native ARM64 versions of the JDK, LLVM and native dependencies:
+
+1. Install an ARM64 JDK, such as
+   [Microsoft Build of OpenJDK](https://learn.microsoft.com/java/openjdk/).
+2. Install the Windows ARM64 LLVM package (`LLVM-<version>-woa64.exe`) from the
+   [LLVM releases](https://github.com/llvm/llvm-project/releases).
+   Add its `bin` directory to `PATH`, or set `LLVM_BIN` to that directory.
+   Verify that `clang -dumpmachine` reports `aarch64-pc-windows-msvc`.
+3. Install [sbt using its Windows installer](https://www.scala-sbt.org/download.html).
+4. Install Visual Studio 2022 Build Tools with the *Desktop development with C++*
+   workload, **MSVC v143 C++ ARM64 build tools**, and a Windows 11 SDK.
+   Run the installer from a native ARM64 PowerShell session.
+5. Build native dependencies with the `arm64-windows-static` vcpkg triplet:
+
+   ```powershell
+   $env:VCPKG_DEFAULT_HOST_TRIPLET = "arm64-windows"
+   vcpkg install bdwgc zlib --triplet=arm64-windows-static
+   ```
+
+Set `SCALANATIVE_INCLUDE_DIRS` and `SCALANATIVE_LIB_DIRS` to the `include` and
+`lib` directories under `<vcpkg>/installed/arm64-windows-static`.
+
+For repository builds and setup helpers, see
+[Windows on ARM64 contributor setup](../contrib/build-setup.md#windows-on-arm64).
+
+### zlib on Windows
+
+Scala Native does not link zlib automatically on Windows, because its library
+name depends on how zlib was built. If your program uses `java.util.zip`, pass
+the matching library to the linker. For the vcpkg `*-windows-static` triplets
+it is `libzs.lib` (zlib 1.4+), `zs.lib` (zlib 1.3.2) or `zlib.lib` (older):
+
+``` scala
+nativeConfig ~= { _.withLinkingOptions(_ :+ "-llibzs") }
+```
+
+Alternatively, set the `SCALANATIVE_LINKING_OPTIONS` environment variable
+(e.g. to `-llibzs`); its flags, separated by whitespace or semicolons, are
+added to the default linking options.
 
 Continue to [sbt](./sbt.md).

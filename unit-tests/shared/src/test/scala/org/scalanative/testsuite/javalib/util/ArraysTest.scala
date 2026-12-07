@@ -207,7 +207,7 @@ class ArraysTest {
     Arrays.fill(bytes, 42.toByte)
     assertArrayEquals(Array[Byte](42, 42, 42, 42, 42, 42), bytes)
 
-    Arrays.fill(bytes, -1.toByte)
+    Arrays.fill(bytes, (-1).toByte)
     assertArrayEquals(Array[Byte](-1, -1, -1, -1, -1, -1), bytes)
   }
 
@@ -216,7 +216,7 @@ class ArraysTest {
     Arrays.fill(bytes, 1, 4, 42.toByte)
     assertArrayEquals(Array[Byte](0, 42, 42, 42, 0, 0), bytes)
 
-    Arrays.fill(bytes, 2, 5, -1.toByte)
+    Arrays.fill(bytes, 2, 5, (-1).toByte)
     assertArrayEquals(Array[Byte](0, 42, -1, -1, -1, 0), bytes)
   }
 
@@ -225,7 +225,7 @@ class ArraysTest {
     Arrays.fill(shorts, 42.toShort)
     assertArrayEquals(Array[Short](42, 42, 42, 42, 42, 42), shorts)
 
-    Arrays.fill(shorts, -1.toShort)
+    Arrays.fill(shorts, (-1).toShort)
     assertArrayEquals(Array[Short](-1, -1, -1, -1, -1, -1), shorts)
   }
 
@@ -234,7 +234,7 @@ class ArraysTest {
     Arrays.fill(shorts, 1, 4, 42.toShort)
     assertArrayEquals(Array[Short](0, 42, 42, 42, 0, 0), shorts)
 
-    Arrays.fill(shorts, 2, 5, -1.toShort)
+    Arrays.fill(shorts, 2, 5, (-1).toShort)
     assertArrayEquals(Array[Short](0, 42, -1, -1, -1, 0), shorts)
   }
 
@@ -1341,6 +1341,39 @@ class ArraysTest {
       "[[...], [null, [null, [...], [[...]]]]]",
       Arrays.deepToString(recArr)
     )
+  }
+
+  @Test def deepToStringRepeatedNestedArray(): Unit = {
+    val leaf = Array[AnyRef]("x")
+    val inner = Array[AnyRef](leaf, leaf)
+    assertEquals("[[x], [x]]", Arrays.deepToString(inner))
+    assertEquals(
+      "[[[x], [x]], [[x], [x]]]",
+      Arrays.deepToString(Array[AnyRef](inner, inner))
+    )
+    val ints = Array[Int](1, 2)
+    assertEquals(
+      "[[1, 2], [[1, 2]], [1, 2]]",
+      Arrays.deepToString(Array[AnyRef](ints, Array[AnyRef](ints), ints))
+    )
+  }
+
+  @Test def toStringLargeArray(): Unit = {
+    val n = 100000
+    val ints = Array.tabulate(n)(identity)
+    val expected = new jl.StringBuilder("[")
+    for (i <- 0 until n) {
+      if (i != 0) expected.append(", ")
+      expected.append(i)
+    }
+    expected.append(']')
+    assertEquals(expected.toString, Arrays.toString(ints))
+
+    val refs = Array.tabulate[AnyRef](n)(i => if (i % 2 == 0) null else "a")
+    val result = Arrays.toString(refs)
+    assertEquals(2 + (n / 2) * 5 + (n - 1) * 2, result.length)
+    assertTrue(result.startsWith("[null, a, null, "))
+    assertTrue(result.endsWith(", null, a]"))
   }
 
 // Tests added for Scala Native.

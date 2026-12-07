@@ -4,8 +4,8 @@ package nscplugin
 import dotty.tools.FatalError
 import dotty.tools.backend.ScalaPrimitivesOps._
 import dotty.tools.dotc.ast.desugar
-import dotty.tools.dotc.util.Property
 import dotty.tools.dotc.util.Spans.*
+import dotty.tools.dotc.util.{Property, SrcPos}
 import dotty.tools.dotc.{ast, core, report, transform}
 import scala.annotation.{switch, tailrec}
 import scala.language.implicitConversions
@@ -108,6 +108,10 @@ trait NirGenExpr(using Context) {
       fun match {
         case _ if sym == defnNir.UnsafePackage_extern =>
           fail(s"extern can be used only from non-inlined extern methods")
+        case _ if sym == defnNir.UnsafePackage_externRedirect =>
+          fail(
+            "externRedirect can be used only as the body of an extern method"
+          )
 
         case _: TypeApply           => genApplyTypeApply(app)
         case Select(Super(_, _), _) =>
@@ -164,6 +168,8 @@ trait NirGenExpr(using Context) {
               curMethodSym.get.isClassConstructor &&
                 rhsp.symbol == defnNir.UnsafePackage_extern
             if (shouldIgnoreAssign) nir.Val.Unit
+            else if (!checkExternAssignable(sym, tree.srcPos))
+              nir.Val.Unit
             else {
               val externTy = genExternType(lhsp.tpe)
               genStoreExtern(externTy, sym, rhs)
@@ -533,11 +539,11 @@ trait NirGenExpr(using Context) {
       val values = genSimpleArgs(elems)
       given nir.SourcePosition = tree.span
 
-      if (values.forall(_.isCanonical) && values.exists(v => !v.isZero))
+      if (values.forall(_.isCanonical) && values.exists(v => !v.isDefaultValue))
         buf.arrayalloc(elemty, nir.Val.ArrayValue(elemty, values), unwind)
       else
         val alloc = buf.arrayalloc(elemty, nir.Val.Int(values.length), unwind)
-        for (v, i) <- values.zipWithIndex if !v.isZero do
+        for (v, i) <- values.zipWithIndex if !v.isDefaultValue do
           given nir.SourcePosition = elems(i).span
           buf.arraystore(elemty, alloc, nir.Val.Int(i), v, unwind)
         alloc
@@ -860,10 +866,22 @@ trait NirGenExpr(using Context) {
           nested.jumpExcludeUnitValue(retty)(mergen, res)
         }
       }
-      withFreshBlockScope(summon[nir.SourcePosition]) { _ =>
-        nested.label(handler, Seq(excv))
-        val res = nested.genTryCatch(retty, excv, mergen, catches)
-        nested.jumpExcludeUnitValue(retty)(mergen, res)
+      // Exceptions thrown by the catch cases must still run the finalizer
+      val catchesHandler =
+        if (catches.isEmpty || finallyp.isEmpty) None else Some(fresh())
+      scoped(
+        curUnwindHandler := catchesHandler.orElse(curUnwindHandler.get)
+      ) {
+        withFreshBlockScope(summon[nir.SourcePosition]) { _ =>
+          nested.label(handler, Seq(excv))
+          val res = nested.genTryCatch(retty, excv, mergen, catches)
+          nested.jumpExcludeUnitValue(retty)(mergen, res)
+        }
+      }
+      catchesHandler.foreach { finallyHandler =>
+        val exc = nir.Val.Local(fresh(), nir.Rt.Throwable)
+        nested.label(finallyHandler, Seq(exc))
+        nested.raise(exc, unwind)
       }
 
       // Append finally to the try/catch instructions and merge them back.
@@ -887,12 +905,18 @@ trait NirGenExpr(using Context) {
         case cd @ CaseDef(pat, _, body) =>
           val (excty, symopt) = pat match {
             case Typed(Ident(nme.WILDCARD), tpt) =>
-              genType(tpt.tpe) -> None
+              (genType(tpt.tpe), None)
             case Ident(nme.WILDCARD) =>
-              genType(defn.ThrowableClass.info.resultType) -> None
+              (genType(defn.ThrowableClass.info.resultType), None)
             case Bind(_, _) =>
-              genType(pat.tpe) -> Some(pat.symbol)
+              (genType(pat.tpe), Some(pat.symbol))
           }
+          // A case `e: (A | B)` tests each alternative: its type is erased
+          // to their common superclass, which would accept more
+          val testTypes = CompilerCompat
+            .multiCatchTypes(cd)
+            .map(_.map(genType(_)))
+            .getOrElse(List(excty))
           val f = ContTree(body) { (buf: ExprBuffer) =>
             withFreshBlockScope(body.span) { _ =>
               symopt.foreach { sym =>
@@ -905,18 +929,25 @@ trait NirGenExpr(using Context) {
             }
             nir.Val.Unit
           }
-          (excty, f, exprPos)
+          (testTypes, f, exprPos)
       }
 
       def wrap(
-          cases: Seq[(nir.Type, ContTree, nir.SourcePosition)]
+          cases: Seq[(List[nir.Type], ContTree, nir.SourcePosition)]
       ): nir.Val =
         cases match {
           case Seq() =>
             buf.raise(exc, unwind)
             nir.Val.Unit
-          case (excty, f, pos) +: rest =>
-            val cond = buf.is(excty, exc, unwind)(using pos, getScopeId)
+          case (testTypes, f, pos) +: rest =>
+            val cond = testTypes
+              .map(buf.is(_, exc, unwind)(using pos, getScopeId))
+              .reduceLeft(
+                buf.bin(nir.Bin.Or, nir.Type.Bool, _, _, unwind)(using
+                  pos,
+                  getScopeId
+                )
+              )
             genIf(
               retty,
               ValTree(f)(cond),
@@ -1335,8 +1366,10 @@ trait NirGenExpr(using Context) {
           val externTy = genExternMethodSig(sym).ret
           genLoadExtern(ty, externTy, sym)
         case Seq(valuep) =>
-          val externTy = genExternType(valuep.tpe)
-          genStoreExtern(externTy, sym, genExpr(valuep))
+          if !checkExternAssignable(sym, valuep.srcPos) then nir.Val.Unit
+          else
+            val externTy = genExternType(valuep.tpe)
+            genStoreExtern(externTy, sym, genExpr(valuep))
       }
     }
 
@@ -1549,10 +1582,6 @@ trait NirGenExpr(using Context) {
 
     private def binaryOperationType(lty: nir.Type, rty: nir.Type) =
       (lty, rty) match {
-        // Bug compatibility with scala/bug/issues/11253
-        case (nir.Type.Long, nir.Type.Float) =>
-          nir.Type.Double
-
         case (nir.Type.Ptr, _: nir.Type.RefKind) =>
           lty
 
@@ -2768,13 +2797,57 @@ trait NirGenExpr(using Context) {
       assert(sym.isExtern, "loadExtern was not extern")
 
       val name = nir.Val.Global(genName(sym), nir.Type.Ptr)
-      val memoryOrder = Option.when(sym.isVolatile)(
-        nir.MemoryOrder.Acquire
-      )
-      fromExtern(
-        ty,
-        buf.load(externTy, name, unwind, memoryOrder)
-      )
+      val valueTpe = sym.info.finalResultType
+      if isExternAddressType(valueTpe) then
+        val cls = valueTpe.widenDealias.typeSymbol
+        genApplyNew(
+          clssym = cls,
+          ctorsym = cls.primaryConstructor,
+          args = List(ValTree(name)()),
+          zone = None
+        )
+      else if isExternAddress(sym) then fromExtern(ty, name)
+      else
+        val memoryOrder = Option.when(sym.isVolatile)(
+          nir.MemoryOrder.Acquire
+        )
+        fromExtern(
+          ty,
+          buf.load(externTy, name, unwind, memoryOrder)
+        )
+    }
+
+    /** Extern globals of these types denote the C object itself, so reading
+     *  them yields its address instead of loading its contents.
+     */
+    private def isExternAddressType(tpe: Type): Boolean = {
+      val sym = tpe.widenDealias.typeSymbol
+      sym.isFixedSizeArray || sym.isAnonymousStruct
+    }
+
+    def isExternAddress(sym: Symbol): Boolean =
+      externVariable(sym).hasAnnotation(defnNir.ByAddressClass)
+
+    private def externVariable(sym: Symbol): Symbol =
+      if sym.isSetter then sym.getter else sym
+
+    private def checkExternAssignable(sym: Symbol, pos: SrcPos): Boolean = {
+      val variable = externVariable(sym)
+      val tpe = variable.info.finalResultType
+      if isExternAddressType(tpe) then
+        report.error(
+          s"Cannot assign to extern variable ${variable.name} of type ${tpe.show}, it is bound to the C object itself. " +
+            "Modify its elements or fields instead.",
+          pos
+        )
+        false
+      else if isExternAddress(variable) then
+        report.error(
+          s"Cannot assign to extern variable ${variable.name} annotated with @byAddress, it is bound to the address of the C object.",
+          pos
+        )
+        false
+      else true
     }
 
     def genStoreExtern(externTy: nir.Type, sym: Symbol, value: nir.Val)(using

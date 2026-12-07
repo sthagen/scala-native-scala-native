@@ -1,7 +1,7 @@
 package scala.scalanative
 package posix
 
-import scalanative.meta.LinktimeInfo.isLinux
+import scalanative.meta.LinktimeInfo
 import scalanative.posix.sys.types
 import scalanative.unsafe.Nat._
 import scalanative.unsafe._
@@ -13,7 +13,7 @@ import scalanative.unsafe._
  */
 
 @extern
-@define("__SCALANATIVE_POSIX_FNMATCH")
+@define("__SCALANATIVE_POSIX_GLOB")
 object glob {
 
   type size_t = types.size_t
@@ -81,6 +81,7 @@ object glob {
 
   /// Methods
 
+  @name("scalanative_glob")
   def glob(
       pattern: CString,
       flags: CInt,
@@ -88,18 +89,43 @@ object glob {
       pglob: Ptr[glob_t]
   ): CInt = extern
 
+  @deprecated(
+    "Binary compatibility: code compiled against 0.5.12 links to this extern name.",
+    "0.5.13"
+  )
+  @name("glob")
+  private[posix] def _glob(
+      pattern: CString,
+      flags: CInt,
+      errfunc: CFuncPtr2[CString, CInt, CInt],
+      pglob: Ptr[glob_t]
+  ): CInt = externRedirect(glob(pattern, flags, errfunc, pglob))
+
+  @name("scalanative_globfree")
   def globfree(pglob: Ptr[glob_t]): CInt = extern
+
+  @deprecated(
+    "Binary compatibility: code compiled against 0.5.12 links to this extern name.",
+    "0.5.13"
+  )
+  @name("globfree")
+  private[posix] def _globfree(pglob: Ptr[glob_t]): CInt =
+    externRedirect(globfree(pglob))
 }
 
 object globOps {
   import glob.{glob_t, size_t, unixGlob_t}
+
+  @resolvedAtLinktime
+  private def useLinuxLayout: Boolean =
+    LinktimeInfo.isLinux && !LinktimeInfo.isAndroid
 
   implicit class glob_tOps(val ptr: Ptr[glob_t]) extends AnyVal {
     def gl_pathc: size_t = ptr._1 // Count of paths matched by pattern.
 
     // Pointer to a list of matched pathnames.
     def gl_pathv: Ptr[CString] =
-      if (isLinux) ptr.asInstanceOf[Ptr[unixGlob_t]]._2
+      if (useLinuxLayout) ptr.asInstanceOf[Ptr[unixGlob_t]]._2
       else ptr._5
 
     // Slots to reserve at the beginning of gl_pathv.
@@ -109,7 +135,7 @@ object globOps {
     def gl_pathc_=(v: size_t): Unit = ptr._1 = v
 
     def gl_pathv_=(v: Ptr[CString]): Unit =
-      if (isLinux)
+      if (useLinuxLayout)
         ptr.asInstanceOf[Ptr[unixGlob_t]]._2 = v
       else
         ptr._5 = v

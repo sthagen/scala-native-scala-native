@@ -62,11 +62,6 @@ class PatternTest {
       classOf[UnsupportedOperationException],
       Pattern.compile("p", Pattern.UNICODE_CHARACTER_CLASS)
     )
-
-    assertThrows(
-      classOf[UnsupportedOperationException],
-      Pattern.compile("q", Pattern.UNIX_LINES)
-    )
   }
 
   @Test def exerciseMatcherMethodsBeforeUsingThem(): Unit = {
@@ -237,14 +232,6 @@ class PatternTest {
     pass("\\p{Latin}", "a")
     fail("\\p{InLatin}", "α")
     pass("\\P{InLatin}", "α") // not in block
-  }
-
-  @Ignore("#620")
-  @Test def notSupportedCharacterClasses(): Unit = {
-    pass("\\0100", "\u0040") // 100 octal = 40 hex
-    pass("\\uBEEF", "\uBEEF")
-    pass("\\e", "\u001B") // escape
-    pass("\\cZ", s"\\x1A") // Control-Z
   }
 
   @Test def characterClasses(): Unit = {
@@ -482,12 +469,63 @@ class PatternTest {
     fail("[a-z&&[^m-p]]", "n")
   }
 
-  @Ignore("#620")
-  @Test def notSupportedPredefinedCharClassesHorizontalAndVertical(): Unit = {
-    pass("\\h", " ")
-    pass("\\H", "a")
-    pass("\\v", "\n")
-    pass("\\V", "a")
+  private def matchingBmpChars(regex: String, flags: Int = 0): String = {
+    val m = Pattern.compile(regex, flags).matcher("")
+    val sb = new java.lang.StringBuilder
+    for (c <- 0 to 0xffff if !Character.isSurrogate(c.toChar)) {
+      if (m.reset(c.toChar.toString).matches()) sb.append(c.toChar)
+    }
+    sb.toString
+  }
+
+  private def bmpCharsExcept(excluded: String): String = {
+    val sb = new java.lang.StringBuilder
+    for (c <- 0 to 0xffff if !Character.isSurrogate(c.toChar)) {
+      if (excluded.indexOf(c) < 0) sb.append(c.toChar)
+    }
+    sb.toString
+  }
+
+  @Test def predefinedCharClassHorizontalWhitespace(): Unit = {
+    val h = "\t \u00a0\u1680\u180e" +
+      "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a" +
+      "\u202f\u205f\u3000"
+    assertEquals(h, matchingBmpChars("\\h"))
+    assertEquals(h, matchingBmpChars("[\\h]"))
+    assertEquals(h, matchingBmpChars("\\h", Pattern.CASE_INSENSITIVE))
+    assertEquals(bmpCharsExcept(h), matchingBmpChars("\\H"))
+    assertEquals(bmpCharsExcept(h), matchingBmpChars("[^\\h]"))
+
+    val m = Pattern
+      .compile("^(?:\\h*\\*)?(\\h*)([^\\h\n]*)\\h*$", Pattern.MULTILINE)
+      .matcher(" * foo\u00a0\n\t*\u3000bar \t")
+    assertTrue(m.find())
+    assertEquals(" ", m.group(1))
+    assertEquals("foo", m.group(2))
+    assertTrue(m.find())
+    assertEquals("\u3000", m.group(1))
+    assertEquals("bar", m.group(2))
+    assertFalse(m.find())
+  }
+
+  @Test def predefinedCharClassWhitespace(): Unit = {
+    val ws = "\t\n\u000b\f\r "
+    assertEquals(ws, matchingBmpChars("\\s"))
+    assertEquals(ws, matchingBmpChars("[\\s]"))
+    assertEquals(bmpCharsExcept(ws), matchingBmpChars("\\S"))
+    assertEquals(bmpCharsExcept(ws), matchingBmpChars("[^\\s]"))
+  }
+
+  @Test def predefinedCharClassVerticalWhitespace(): Unit = {
+    val v = "\n\u000b\f\r\u0085\u2028\u2029"
+    assertEquals(v, matchingBmpChars("\\v"))
+    assertEquals(v, matchingBmpChars("[\\v]"))
+    assertEquals(v, matchingBmpChars("\\v", Pattern.CASE_INSENSITIVE))
+    assertEquals(bmpCharsExcept(v), matchingBmpChars("\\V"))
+    assertEquals(bmpCharsExcept(v), matchingBmpChars("[^\\v]"))
+    assertEquals("a|b|c", "a\r\nb\u2028c".replaceAll("\\v+", "|"))
+    assertEquals("\u000b\f\r", matchingBmpChars("[\\v-\\r]"))
+    assertEquals("\u000b-", matchingBmpChars("[\\v-]"))
   }
 
   @Ignore("#620")
@@ -675,6 +713,41 @@ class PatternTest {
     syntax("foo(bar(foo)baz", "Unclosed group", 15)
     syntax("(?q)", "Unknown inline modifier", 2) // bad perl operator
     syntax("foo(foo)bar)baz", "Unmatched closing ')'", 10)
+  }
+
+  @Test def unsupportedConstructsHaveClearMessages(): Unit = {
+    assumeFalse("Supported by the JVM", executingInJVM)
+
+    def unsupported(pattern: String, construct: String, index: Int): Unit = {
+      val e = assertThrows(
+        classOf[PatternSyntaxException],
+        Pattern.compile(pattern)
+      )
+      assertEquals(
+        s"$construct is not supported in Scala Native",
+        e.getDescription
+      )
+      assertEquals(pattern, e.getPattern)
+      assertEquals(index, e.getIndex)
+    }
+
+    unsupported("\\h*+$", "Possessive quantifier *+", 2)
+    unsupported("a++b", "Possessive quantifier ++", 1)
+    unsupported("a?+", "Possessive quantifier ?+", 1)
+    unsupported("a{2,3}+", "Possessive quantifier {2,3}+", 1)
+    assertThrows(classOf[PatternSyntaxException], Pattern.compile("a*?+"))
+    unsupported("x(?=y)", "Lookahead (?=X)", 1)
+    unsupported("x(?!y)", "Negative lookahead (?!X)", 1)
+    unsupported("(?<=\\n)x", "Lookbehind (?<=X)", 0)
+    unsupported("(?<!a)x", "Negative lookbehind (?<!X)", 0)
+    unsupported("(?>a|ab)c", "Atomic group (?>X)", 0)
+    unsupported("(a)\\1", "Backreference \\1", 3)
+    unsupported("(a)\\9", "Backreference \\9", 3)
+    unsupported("(?<n>a)\\k<n>", "Backreference \\k<name>", 7)
+
+    // Still valid: lazy quantifiers and named groups.
+    assertTrue(Pattern.matches("a+?b", "aab"))
+    assertTrue(Pattern.matches("(?<lt>a)", "a"))
   }
 
   private def syntax(pattern: String, description: String, index: Int): Unit = {

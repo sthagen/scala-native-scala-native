@@ -8,7 +8,7 @@ sealed trait Config {
 
   private val testSuffix = "-test"
 
-  /** Base Directory for native work products. */
+  /** Base Directory for native work products, always absolute. */
   def baseDir: Path
 
   /** Indicates whether this is a test config or not. */
@@ -153,10 +153,36 @@ sealed trait Config {
     }
   }
 
-  private[scalanative] lazy val targetsMac: Boolean =
+  /** Any of Apple platforms: macOS, iOS, tvOS, watchOS, visionOS */
+  private[scalanative] lazy val targetsApple: Boolean =
     compilerConfig.targetTriple.fold(Platform.isMac) { customTriple =>
       Seq("mac", "apple", "darwin").exists(customTriple.contains(_))
     }
+
+  /** macOS only, see [[targetsApple]] */
+  private[scalanative] lazy val targetsMac: Boolean =
+    targetsApple && appleSdkName.isEmpty
+
+  /** Name of the Xcode SDK required to build for Apple platforms other than
+   *  macOS, e.g. `iphoneos` or `appletvsimulator`.
+   */
+  private[scalanative] lazy val appleSdkName: Option[String] =
+    compilerConfig.targetTriple
+      .filter(_ => targetsApple)
+      .map(TargetTriple.parse(_))
+      .flatMap { triple =>
+        val isSimulator = triple.env == "simulator"
+        def sdk(device: String, simulator: String) =
+          Some(if (isSimulator) simulator else device)
+        triple.os match {
+          case "ios" if triple.env == "macabi" => None // uses the macOS SDK
+          case "ios"     => sdk("iphoneos", "iphonesimulator")
+          case "tvos"    => sdk("appletvos", "appletvsimulator")
+          case "watchos" => sdk("watchos", "watchsimulator")
+          case "xros"    => sdk("xros", "xrsimulator")
+          case _         => None
+        }
+      }
 
   private[scalanative] lazy val targetsMsys: Boolean = {
     compilerConfig.targetTriple.fold(Platform.isMsys) { customTriple =>
@@ -174,6 +200,11 @@ sealed trait Config {
       Seq("linux").exists(customTriple.contains(_))
     }
 
+  private[scalanative] lazy val targetsFreeBSD: Boolean =
+    compilerConfig.targetTriple.fold(Platform.isFreeBSD) { customTriple =>
+      customTriple.contains("freebsd")
+    }
+
   private[scalanative] lazy val targetsOpenBSD: Boolean =
     compilerConfig.targetTriple.fold(Platform.isOpenBSD) { customTriple =>
       Seq("openbsd").exists(customTriple.contains(_))
@@ -182,6 +213,12 @@ sealed trait Config {
   private[scalanative] lazy val targetsNetBSD: Boolean =
     compilerConfig.targetTriple.fold(Platform.isNetBSD) { customTriple =>
       Seq("netbsd").exists(customTriple.contains(_))
+    }
+
+  private[scalanative] lazy val targetsAarch64: Boolean =
+    compilerConfig.configuredOrDetectedTriple.arch match {
+      case TargetTriple.Arch.aarch64 | TargetTriple.Arch.aarch64_be => true
+      case _                                                        => false
     }
 
   // see https://no-color.org/
@@ -195,9 +232,13 @@ sealed trait Config {
     compilerConfig.gc match {
       case GC.Immix | GC.Commix | GC.Experimental =>
         compilerConfig.multithreadingSupport && {
-          sys.env
-            .get("SCALANATIVE_GC_TRAP_BASED_YIELDPOINTS")
-            .map(_ == "1")
+          /* GarbageCollectorConfig.trapBasedYieldPoints, else the
+           * SCALANATIVE_GC_TRAP_BASED_YIELDPOINTS environment variable.
+           */
+          GarbageCollectorConfig.Settings
+            .resolve(compilerConfig)
+            .values
+            .trapBasedYieldPoints
             .getOrElse(compilerConfig.mode.isInstanceOf[Mode.Release])
         }
       case _ => false
@@ -207,9 +248,7 @@ sealed trait Config {
     targetsWindows || {
       val disabled = compilerConfig.cppOptions.contains("-fno-cxx-exceptions")
       val enabled = compilerConfig.cppOptions.contains("-fcxx-exceptions")
-      // New EH does not work good with LTO https://github.com/scala-native/scala-native/issues/4190
-      val enabledLTO = compilerConfig.lto != build.LTO.none
-      !disabled && (enabled || enabledLTO)
+      !disabled && enabled
     }
 }
 
@@ -221,7 +260,7 @@ object Config {
    */
   def empty: Config =
     Impl(
-      baseDir = Paths.get(""),
+      baseDir = Paths.get("").toAbsolutePath(),
       testConfig = false,
       moduleName = "",
       mainClass = None,
@@ -243,7 +282,7 @@ object Config {
   ) extends Config {
 
     def withBaseDir(value: Path): Config =
-      copy(baseDir = value)
+      copy(baseDir = value.toAbsolutePath())
 
     def withTestConfig(value: Boolean): Config =
       copy(testConfig = value)

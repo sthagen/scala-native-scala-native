@@ -380,7 +380,16 @@ object socket {
   @name("scalanative_sockatmark") // A stub on Win32, see top of file
   def sockatmark(socket: CInt): CInt = extern
 
+  @name("scalanative_socket")
   def socket(domain: CInt, tpe: CInt, protocol: CInt): CInt = extern
+
+  // Binary compatibility: code compiled against 0.5.12 links to this extern name.
+  @name("socket")
+  private[posix] def _socket(
+      domain: CInt,
+      tpe: CInt,
+      protocol: CInt
+  ): CInt = externRedirect(socket(domain, tpe, protocol))
 
   @name("scalanative_socketpair") // A stub on Win32, see top of file
   def socketpair(domain: CInt, tpe: CInt, protocol: CInt, sv: Ptr[Int]): CInt =
@@ -396,7 +405,7 @@ object socketOps {
   // Also used by posixlib netinet/in.scala
   @resolvedAtLinktime
   def useSinXLen = !isLinux &&
-    (isMac || isFreeBSD || isOpenBSD || isNetBSD)
+    (isApple || isFreeBSD || isOpenBSD || isNetBSD)
 
   implicit class sockaddrOps(val ptr: Ptr[sockaddr]) extends AnyVal {
     def sa_len: uint8_t = if (!useSinXLen) {

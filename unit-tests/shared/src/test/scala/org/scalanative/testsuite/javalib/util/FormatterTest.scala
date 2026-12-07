@@ -5,6 +5,7 @@ import java.math.{BigDecimal, BigInteger}
 import java.util._
 
 import org.junit.Assert._
+import org.junit.Assume._
 import org.junit.Test
 
 import org.scalanative.testsuite.utils.AssertThrows.assertThrows
@@ -437,10 +438,10 @@ class FormatterTest {
     assertF(" 664", "% (o", new BigInteger("436"))
     assertF("(664)", "% (o", new BigInteger("-436"))
 
-    assertF("           366", "%14o", -10.toByte)
-    assertF("00366", "%05o", -10.toByte)
-    assertF("177766", "%5o", -10.toShort)
-    assertF("000000000177766", "%015o", -10.toShort)
+    assertF("           366", "%14o", (-10).toByte)
+    assertF("00366", "%05o", (-10).toByte)
+    assertF("177766", "%5o", (-10).toShort)
+    assertF("000000000177766", "%015o", (-10).toShort)
 
     testWithNull('o', "#+ 0(", acceptPrecision = false, acceptUpperCase = false)
 
@@ -490,16 +491,16 @@ class FormatterTest {
     assertF("0x0003ade68b1", "%0#13x", new BigInteger("987654321"))
     assertF("-0x003ade68b1", "%0#13x", new BigInteger("-987654321"))
 
-    assertF("fc", "%x", -4.toByte)
+    assertF("fc", "%x", (-4).toByte)
     assertF("0x005", "%0#5x", 5.toByte)
     assertF("  0x5", "%#5x", 5.toByte)
     assertF("  0X5", "%#5X", 5.toByte)
-    assertF("fd", "%x", -3.toByte)
+    assertF("fd", "%x", (-3).toByte)
 
     assertF("0x005", "%0#5x", 5.toShort)
     assertF("  0x5", "%#5x", 5.toShort)
     assertF("  0X5", "%#5X", 5.toShort)
-    assertF("fffd", "%x", -3.toShort)
+    assertF("fffd", "%x", (-3).toShort)
 
     assertF("ffffffffffff2bcf", "%x", -54321L)
     assertF("28EEA4CB1", "%X", 10987654321L)
@@ -613,7 +614,7 @@ class FormatterTest {
     assertF("1.23456003380946520000e+30", "%.20e", 1.23456e30f)
     assertF("1.23456003380946520000e+30", "%.20e", 1.23456e30f.toDouble)
     assertF("-1.23456003380946520000e+30", "%.20e", -1.23456e30f)
-    assertF("-1.23456003380946520000e+30", "%.20e", -1.23456e30f.toDouble)
+    assertF("-1.23456003380946520000e+30", "%.20e", (-1.23456e30f).toDouble)
 
     // Special cases
 
@@ -966,7 +967,7 @@ class FormatterTest {
     assertF("1.2345600338094652000e+30", "%.20g", 1.23456e30f)
     assertF("1.2345600338094652000e+30", "%.20g", 1.23456e30f.toDouble)
     assertF("-1.2345600338094652000e+30", "%.20g", -1.23456e30f)
-    assertF("-1.2345600338094652000e+30", "%.20g", -1.23456e30f.toDouble)
+    assertF("-1.2345600338094652000e+30", "%.20g", (-1.23456e30f).toDouble)
 
     // Special cases
 
@@ -1311,7 +1312,7 @@ class FormatterTest {
     assertF("1.23456001281738280000", "%.20f", 1.23456f)
     assertF("1.23456001281738280000", "%.20f", 1.23456f.toDouble)
     assertF("-1.23456001281738280000", "%.20f", -1.23456f)
-    assertF("-1.23456001281738280000", "%.20f", -1.23456f.toDouble)
+    assertF("-1.23456001281738280000", "%.20f", (-1.23456f).toDouble)
     assertF("30000001024.000000", "%f", 3e10f)
     assertF("30000001024.000000", "%f", 3e10f.toDouble)
 
@@ -1845,20 +1846,41 @@ class FormatterTest {
     }
   }
 
-  @Test def indexTooLargeUsesLastIndex(): Unit = {
+  // JDK 16+ rejects argument indices, widths and precisions that overflow an Int
+  @Test def indexTooLargeOrZeroThrows(): Unit = {
+    assumeFalse(executingInJVMOnLowerThanJDK(16))
+    for (format <- Seq("%9876543210$d", "%d %9876543210$d", "%0$d")) {
+      val e = expectFormatterThrows(
+        classOf[IllegalFormatException],
+        format,
+        56,
+        78
+      )
+      assertEquals(
+        "java.util.IllegalFormatArgumentIndexException",
+        e.getClass().getName()
+      )
+    }
+  }
+
+  @Test def widthOrPrecisionTooLargeThrows(): Unit = {
+    assumeFalse(executingInJVMOnLowerThanJDK(16))
     expectFormatterThrows(
-      classOf[MissingFormatArgumentException],
-      "%9876543210$d",
+      classOf[IllegalFormatWidthException],
+      "%d %9876543210d",
       56,
       78
     )
-
-    assertF("56 56", "%d %9876543210$d", 56, 78)
-  }
-
-  @Test def widthOrPrecisionTooLargeIsIgnored(): Unit = {
-    assertF("56 78", "%d %9876543210d", 56, 78)
-    assertF("56 78", "%d %.9876543210d", 56, 78)
+    expectFormatterThrows(
+      classOf[IllegalFormatPrecisionException],
+      "%d %.9876543210d",
+      56,
+      78
+    )
+    expectFormatterThrows(
+      classOf[IllegalFormatWidthException],
+      "%99999999999999999999n"
+    )
   }
 
   @Test def closeThenUseThrows(): Unit = {

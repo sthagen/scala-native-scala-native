@@ -20,8 +20,21 @@ private[runtime] object StackTrace {
       unwind.get_context(context)
       unwind.init_local(cursor, context)
 
-      override def hasNext: Boolean = unwind.step(cursor) > 0
+      // Each step moves the cursor to the caller, so hasNext must step once
+      // per element however often it is called
+      private var stepped = false
+      private var hasFrame = false
+
+      override def hasNext: Boolean = {
+        if (!stepped) {
+          hasFrame = unwind.step(cursor) > 0
+          stepped = true
+        }
+        hasFrame
+      }
       override def next(): StackTraceElement = {
+        if (!hasNext) throw new NoSuchElementException("no more stack frames")
+        stepped = false
         unwind.get_reg(cursor, unwind.UNW_REG_IP, ip)
         val addr =
           Intrinsics.castRawSizeToLongUnsigned(Intrinsics.loadRawSize(ip))
@@ -187,7 +200,7 @@ private[runtime] object StackTrace {
 
   @resolvedAtLinktime
   private def hasDebugInfo: Boolean =
-    (LinktimeInfo.isMac || LinktimeInfo.isLinux) &&
+    (LinktimeInfo.isApple || LinktimeInfo.isLinux || LinktimeInfo.isWindows) &&
       !LinktimeInfo.is32BitPlatform &&
       LinktimeInfo.sourceLevelDebuging.generateFunctionSourcePositions
 
@@ -200,20 +213,8 @@ private[runtime] object StackTrace {
       else Backtrace.Position.empty
 
     def withNameFromDWARF() = {
-      // linkageName has an extra "_" that we don't want in stack traces
-      def isScalaNativeMangledName =
-        ffi.strncmp(
-          position.linkageName,
-          c"__SM",
-          Intrinsics.castIntToRawSize(4)
-        ) == 0
-      val symbol =
-        if (isScalaNativeMangledName)
-          // skip first `_`
-          position.linkageName + 1
-        else position.linkageName
-
-      parseStackTraceElement(symbol, position)
+      // SymbolFormatter accepts both ordinary and decorated linkage names.
+      parseStackTraceElement(position.linkageName, position)
     }
 
     def withNameFromUnwind() = {

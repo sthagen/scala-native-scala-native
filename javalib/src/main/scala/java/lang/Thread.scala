@@ -19,6 +19,7 @@ import scala.scalanative.runtime.NativeThread.State._
 import scala.scalanative.runtime.NativeThread.{State => _, _}
 import scala.scalanative.runtime.javalib.Proxy
 import scala.scalanative.runtime.{NativeThread, UnsupportedFeature}
+import scala.scalanative.unsafe.{CInt, exported}
 
 class Thread private[lang] (
     @volatile private var name: String,
@@ -30,6 +31,8 @@ class Thread private[lang] (
   @volatile protected var interruptedState = false
   // Argument of blocker set by LockSupport.park* methods
   @volatile private[java] var parkBlocker: Object = _
+  // Operation in progress, see Interruptible.beginInterruptible
+  @volatile private[java] var interruptible: Interruptible = _
 
   private var unhandledExceptionHandler: Thread.UncaughtExceptionHandler = _
 
@@ -253,6 +256,15 @@ class Thread private[lang] (
     interruptedState = true
     if (isAlive())
       platformCtx.nativeThread.interrupt()
+    notifyInterruptible()
+  }
+
+  // Wakes the operation this thread is blocked in. Call after setting the flag.
+  private[java] final def notifyInterruptible(): Unit = {
+    // Pairs with the fence in Interruptible.beginInterruptible.
+    if (isMultithreadingEnabled) atomic_thread_fence(memory_order_seq_cst)
+    val target = interruptible
+    if (target != null) target.interruptBy(this)
   }
   private[java] def setInterrupt(): Unit = {
     if (!interruptedState) {
@@ -572,11 +584,80 @@ object Thread {
     override protected val tid: scala.Long = 0L
     inheritableThreadLocals = new ThreadLocal.Values()
     platformCtx.nativeThread = nativeCompanion.create(this, 0L)
+    if (isMultithreadingEnabled) {
+      warmExternalAdoptionModules(platformCtx.group)
+    }
+  }
+
+  private def warmExternalAdoptionModules(group: ThreadGroup): Unit = {
+    val id = ThreadIdentifiers.next()
+    val ctx = PlatformThreadContext(
+      group = group,
+      task = null,
+      stackSize = 0L,
+      daemon = true
+    )
+    if (id <= 0L || (ctx.group ne group))
+      throw new IllegalStateException("external adoption module warm-up failed")
   }
 
   @alwaysinline private[lang] def nativeCompanion: NativeThread.Companion =
     if (isWindows) WindowsThread
     else PosixThread
+
+  @exported("scalanative_externalThread_adopt")
+  private[lang] def adoptExternalThread(): CInt = {
+    var nativeThread: NativeThread = null
+    var provisional = false
+    try {
+      val thread = new Thread(
+        name = "native-thread",
+        platformCtx = PlatformThreadContext(
+          // Adoption has no logical/native identity yet. Do not call the
+          // public accessor, which loads Thread.State and can wait on a
+          // module monitor. The bootstrap group also outlives its identity.
+          group = MainThread.platformCtx.group,
+          task = null,
+          stackSize = 0L,
+          daemon = true
+        )
+      )
+      NativeThread.bindProvisionalExternalThread(thread)
+      provisional = true
+      nativeThread =
+        if (isWindows) WindowsThread.adoptCurrentThread(thread)
+        else PosixThread.adoptCurrentThread(thread)
+      thread.platformCtx.nativeThread = nativeThread
+      NativeThread.bindExternalThread(nativeThread)
+      provisional = false
+      0
+    } catch {
+      case failure: Throwable =>
+        // Preserve the cause before translating adoption failures to a native
+        // status. Diagnostics must not prevent cleanup if resources are low.
+        try {
+          failure.showStackTrace()
+          scala.scalanative.libc.stdio.fflush(null)
+        } catch { case _: Throwable => () }
+        if (nativeThread != null)
+          NativeThread.releaseExternalThread(nativeThread)
+        else if (provisional) NativeThread.clearProvisionalExternalThread()
+        1
+    }
+  }
+
+  @exported("scalanative_externalThread_release")
+  private[lang] def releaseExternalThread(nativeThread: NativeThread): CInt = {
+    val status = NativeThread.releaseExternalThread(nativeThread)
+    if (status == 0) {
+      // MainThread remains reachable through its bootstrap module after a
+      // library host exits. Terminated identities must not retain locals.
+      val thread = nativeThread.thread
+      thread.threadLocals = null
+      thread.inheritableThreadLocals = null
+    }
+    status
+  }
 
   def activeCount(): Int = currentThread()
     .getThreadGroup()

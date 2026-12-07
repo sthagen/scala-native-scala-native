@@ -6,13 +6,13 @@ The design is described in terms of a well-known **polling-page safepoint** idea
 
 ## What the mutator does at a yield point
 
-The compiler lowers `scalanative_GC_yield` (when traps are on) to a **volatile load** through the thread-local pointer `scalanative_GC_yieldpoint_trap`. That pointer refers to a small mapping: readable while idle, **`PROT_NONE` while the GC wants a safepoint**, so the load faults.
+The compiler lowers `scalanative_GC_yield` (when traps are on) to a **volatile load** through the global pointer `scalanative_GC_yieldpoint_trap`. That pointer refers to one small mapping shared by all mutators: readable while idle, **`PROT_NONE` while the GC wants a safepoint**, so the load faults.
 
 See `tools/.../AbstractCodeGen.scala` (GC yield lowering) and `gc/shared/YieldPointTrap.c` (`mprotect` arm/disarm).
 
 ## Why not call `Synchronizer_yield()` inside the signal handler?
 
-POSIX limits which library calls are **async-signal-safe** inside a signal handler. `Synchronizer_yield()` uses atomics, `sigwait`, and other runtime that is not in that set. Calling it directly from `sigaction` works on many platforms in practice but is fragile.
+POSIX limits which library calls are **async-signal-safe** inside a signal handler. `Synchronizer_yield()` uses atomics, a mutex and condition variable wait, and other runtime that is not in that set. Calling it directly from `sigaction` works on many platforms in practice but is fragile.
 
 In that family of VMs, the usual approach is: in the handler, **only** classify the fault, then **resume in normal thread context** at a small stub (or generated entry) that performs the real safepoint work—rather than running the full safepoint logic inside the async-signal handler.
 
@@ -22,6 +22,21 @@ Scala Native follows the same *idea* on POSIX (with its own `ucontext` + assembl
 2. **`scalanative_gc_safepoint_prepare_redirect(uap, mutator)`** (`gc/shared/SafepointPollTrampoline.c`) stores the faulting **instruction pointer** in `MutatorThread.safepointResumePc` and sets the **`ucontext` PC** to **`scalanative_gc_safepoint_poll_trampoline`**.
 3. When the kernel returns from the signal, the thread runs the **assembly trampoline**, which saves registers, calls **`Synchronizer_yield()`** via `scalanative_gc_safepoint_poll_run_yield`, restores registers, and **branches to `safepointResumePc`**. By then the trap is disarmed, so the retried volatile load succeeds.
 
+### x86_64: red zone, scratch registers and stack alignment
+
+The interrupted code can be a leaf function that keeps live spills in the 128-byte SysV **red zone** below `%rsp`, with any register (`%r10`/`%r11` included) holding a live value. So on x86_64 the redirect does not simply replace the PC:
+
+- `prepare_redirect` emulates a `call` that **skips the red zone**: it lowers `%rsp` by `128 + 8`, reserving the return slot, and then points `%rip` at the trampoline.
+- The handler must **not write** the return slot: the kernel places the signal frame directly below the red zone, and on Darwin that slot is `ucontext->uc_mcontext`, which `sigreturn` reads back (#5393). The trampoline writes it after `Synchronizer_yield()`, from `scalanative_gc_safepoint_load_resume_pc`, as the aarch64 trampoline does.
+- The trampoline returns with **`ret $128`**: it pops the interrupted `%rip` and drops the red-zone skip in one instruction, so resuming needs **no scratch register**. `rflags` are saved and restored with `pushfq`/`popfq`.
+- Before calling C, the trampoline aligns `%rsp` to 16 bytes; `%rbp` carries the unaligned value across the call.
+
+### aarch64: SIMD registers and x16
+
+A poll is not a call, so the trampoline saves all of **Q0–Q31**, **X0–X30**, **NZCV** and **FPSR**. It resumes with `br x16`, so the code generator emits aarch64 polls as inline asm that declares **x16 as clobbered**.
+
+Darwin gives leaf functions a 128-byte **red zone** below `sp`, as SysV does on x86_64. There `prepare_redirect` lowers `sp` by 128 before the trampoline builds its frame, and the trampoline adds it back before `br x16`.
+
 Windows uses the **vectored exception** path and still runs `Synchronizer_yield()` from the filter (no `ucontext`); the trampoline header stubs `prepare_redirect` to a no-op there.
 
 ## Source layout
@@ -30,8 +45,8 @@ Windows uses the **vectored exception** path and still runs `Synchronizer_yield(
 | --- | --- |
 | `gc/shared/SafepointPollTrampoline.h` | Public C API between synchronizer and trampoline |
 | `gc/shared/SafepointPollTrampoline.c` | `ucontext` PC get/set, `prepare_redirect`, small C helpers for the asm |
-| `gc/shared/SafepointPollTrampoline-x86_64.S` | Trampoline: XMM0–15 + GPRs, then yield, resume |
-| `gc/shared/SafepointPollTrampoline-aarch64.S` | Trampoline: Q0–Q7 + X0–X30, then yield, resume |
+| `gc/shared/SafepointPollTrampoline-x86_64.S` | Trampoline: XMM0–15 + GPRs + rflags, then yield, `ret $128` |
+| `gc/shared/SafepointPollTrampoline-aarch64.S` | Trampoline: Q0–Q31 + X0–X30 + NZCV/FPSR, then yield, resume via x16 |
 | `gc/immix/Synchronizer.c`, `gc/commix/Synchronizer.c` | Install trap handler; call `prepare_redirect` or fall back to in-handler yield |
 
 ## Platform support
@@ -43,7 +58,7 @@ Windows uses the **vectored exception** path and still runs `Synchronizer_yield(
 ## Limitations and future work
 
 - **x86_64:** The trampoline saves **XMM0–15** (128-bit lanes). It does **not** save **YMM/ZMM** upper lanes, **MXCSR**, or x87 state. Poll sites that rely on wider AVX across the fault are theoretically at risk; extending the frame would follow the same pattern.
-- **aarch64:** **Q0–Q7** are saved (typical caller-saved SIMD). **Callee-saved** `d8`–`d15` / `q8`–`q15` follow the AAPCS64 callee rules for the C code we call. Full FP control registers are not saved.
+- **aarch64:** **Q0–Q31** (128-bit), NZCV and FPSR are saved. SVE `Z`/`P` registers beyond 128 bits and FPCR are not; generated code does not use SVE unless targeted explicitly, and FPCR is preserved by the C code we call.
 - **Other Unixes** (e.g. *BSD) may need extra `ucontext` field mappings to enable redirect; until then they use the in-handler fallback.
 
 ## Related user-facing behavior

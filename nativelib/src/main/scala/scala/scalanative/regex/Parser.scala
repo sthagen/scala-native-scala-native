@@ -200,6 +200,15 @@ class Parser(wholeRegexp: String, _flags: Int) {
         flags ^= RE2.NON_GREEDY
       }
       if (lastRepeatPos != -1) {
+        val quantifier = t.from(lastRepeatPos)
+        val lazyThenPlus = quantifier.length > 2 && quantifier.endsWith("?+")
+        if (op == ROP.PLUS && !lazyThenPlus) {
+          unsupported(
+            s"Possessive quantifier $quantifier",
+            t,
+            lastRepeatPos
+          )
+        }
         // In Perl it is not allowed to stack repetition operators:
         // a** is a syntax error, not a doubled star, and a++ means
         // something else entirely, which we don't support!
@@ -770,6 +779,12 @@ class Parser(wholeRegexp: String, _flags: Int) {
           case '.' =>
             if ((flags & RE2.DOT_NL) != 0) {
               op(ROP.ANY_CHAR)
+            } else if ((flags & (RE2.JAVA_LINES | RE2.UNIX_LINES)) ==
+                  RE2.JAVA_LINES) {
+              val re = newRegexp(ROP.CHAR_CLASS)
+              re.flags = flags
+              re.runes = Parser.anyRuneNotLineTerminator()
+              push(re)
             } else {
               op(ROP.ANY_CHAR_NOT_NL)
             }
@@ -840,6 +855,13 @@ class Parser(wholeRegexp: String, _flags: Int) {
                 case 'z' =>
                   op(ROP.END_TEXT)
                   breakBigswitch = true
+                case 'Z' =>
+                  if ((flags & RE2.JAVA_LINES) != 0) {
+                    op(ROP.END_TEXT).flags |= RE2.WAS_DOLLAR
+                    breakBigswitch = true
+                  } else {
+                    t.rewindTo(savedPos)
+                  }
                 case _ =>
                   t.rewindTo(savedPos)
               }
@@ -933,6 +955,15 @@ class Parser(wholeRegexp: String, _flags: Int) {
 
     val s = t.rest()
 
+    val unsupportedGroup =
+      if (s.startsWith("(?=")) "Lookahead (?=X)"
+      else if (s.startsWith("(?!")) "Negative lookahead (?!X)"
+      else if (s.startsWith("(?<=")) "Lookbehind (?<=X)"
+      else if (s.startsWith("(?<!")) "Negative lookbehind (?<!X)"
+      else if (s.startsWith("(?>")) "Atomic group (?>X)"
+      else null
+    if (unsupportedGroup != null) unsupported(unsupportedGroup, t, startPos)
+
     val (isNamedCapture, namedCaptureStart, namedCaptureSkip) =
       if (s.startsWith("(?<")) { // Java style is most likely
         (true, 3, 4)
@@ -992,6 +1023,9 @@ class Parser(wholeRegexp: String, _flags: Int) {
             sawFlag = true
           case 's' =>
             flags |= RE2.DOT_NL
+            sawFlag = true
+          case 'd' =>
+            flags |= RE2.UNIX_LINES
             sawFlag = true
           case 'U' =>
             flags |= RE2.NON_GREEDY
@@ -1333,7 +1367,8 @@ class Parser(wholeRegexp: String, _flags: Int) {
           continue = true
         } else {
           // Look for Perl character class symbols (extension).
-          if (parsePerlClassEscape(t, cc)) {
+          // Java reads \v as U+000B when it is followed by '-'.
+          if (!t.lookingAt("\\v-") && parsePerlClassEscape(t, cc)) {
             continue = true
           } else {
             t.rewindTo(beforePos)
@@ -1378,6 +1413,23 @@ class Parser(wholeRegexp: String, _flags: Int) {
 }
 
 object Parser {
+
+  private[regex] val AnyRuneNotLineTerminator: Array[Int] =
+    Array(
+      0,
+      0x09,
+      0x0b,
+      0x0c,
+      0x0e,
+      0x84,
+      0x86,
+      0x2027,
+      0x202a,
+      Unicode.MAX_RUNE
+    )
+
+  private[regex] def anyRuneNotLineTerminator(): Array[Int] =
+    AnyRuneNotLineTerminator.clone()
 
   // SN re2s-to-regex porting note.  The goal is for the text here
   // to be identical with the JVM.
@@ -1747,6 +1799,23 @@ object Parser {
   // parseEscape parses an escape sequence at the beginning of s
   // and returns the rune.
   // Pre: t at '\\'.  Post: after escape.
+  private def unsupportedBackreference(
+      t: StringIterator,
+      form: String
+  ): Nothing =
+    unsupported(s"Backreference $form", t, t.pos() - 2)
+
+  private def unsupported(
+      construct: String,
+      t: StringIterator,
+      index: Int
+  ): Nothing =
+    throw new PatternSyntaxException(
+      s"$construct is not supported in Scala Native",
+      t.str,
+      index
+    )
+
   private def parseEscape(t: StringIterator): Int = {
     def invalidEscape: Nothing = {
       throw new PatternSyntaxException(ERR_INVALID_ESCAPE, t.str, t.pos() - 1)
@@ -1758,11 +1827,16 @@ object Parser {
     var c = t.pop()
 
     (c: @scala.annotation.switch) match {
+      case '8' | '9' =>
+        unsupportedBackreference(t, "\\" + c.toChar)
+      case 'k' =>
+        if (t.lookingAt("<")) unsupportedBackreference(t, "\\k<name>")
+        else invalidEscape
       // Octal escapes.
       case '1' | '2' | '3' | '4' | '5' | '6' | '7' =>
         // Single non-zero digit is a backreference not supported
         if (!t.more() || t.peek() < '0' || t.peek() > '7') {
-          invalidEscape
+          unsupportedBackreference(t, "\\" + c.toChar)
         } else {
           // fallthrough
           var r = c - '0'
@@ -1779,19 +1853,16 @@ object Parser {
           }
           r
         }
-      // Consume up to three octal digits already have one.
+      // Java octal escape: \0n, \0nn or \0mnn with m in 0-3.
       case '0' =>
-        var r = c - '0'
-        var i = 1
-        var breakInner = false
-        while (i < 3 && !breakInner) {
-          if (!t.more() || t.peek() < '0' || t.peek() > '7') {
-            breakInner = true
-          } else {
-            r = r * 8 + t.peek() - '0'
-            t.skip(1) // digit
-            i += 1
-          }
+        def isOctal: Boolean = t.more() && t.peek() >= '0' && t.peek() <= '7'
+        if (!isOctal) invalidEscape
+        val maxDigits = if (t.peek() <= '3') 3 else 2
+        var r = 0
+        var i = 0
+        while (i < maxDigits && isOctal) {
+          r = r * 8 + t.pop() - '0'
+          i += 1
         }
         r
 
@@ -1836,13 +1907,37 @@ object Parser {
         } else {
           // Easy case: two hex digits.
           val x = Utils.unhex(c)
-          c = t.pop()
-          val y = Utils.unhex(c)
-          if (x < 0 || y < 0) {
+          if (x < 0 || !t.more()) {
+            invalidEscape
+          }
+          val y = Utils.unhex(t.pop())
+          if (y < 0) {
             invalidEscape
           }
           x * 16 + y
         }
+
+      // Java UTF-16 escape, a surrogate pair may be given as two escapes.
+      case 'u' =>
+        val r = parseUtf16Escape(t)
+        if (Character.isHighSurrogate(r.toChar) && t.lookingAt("\\u")) {
+          val savedPos = t.pos()
+          t.skip(2)
+          val low = parseUtf16Escape(t)
+          if (Character.isLowSurrogate(low.toChar))
+            Character.toCodePoint(r.toChar, low.toChar)
+          else {
+            t.rewindTo(savedPos)
+            r
+          }
+        } else r
+
+      // Java control character escape.
+      case 'c' =>
+        if (!t.more()) {
+          invalidEscape
+        }
+        t.pop() ^ 64
 
       // C escapes.  There is no case 'b', to avoid misparsing
       // the Perl word-boundary \b as the C backspace \b
@@ -1851,7 +1946,9 @@ object Parser {
       // If you want a backspace, embed a literal backspace
       // character or use \x08.
       case 'a' =>
-        7 // No \a in Java
+        7
+      case 'e' =>
+        0x1b
       case 'f' =>
         '\f'
       case 'n' =>
@@ -1875,6 +1972,25 @@ object Parser {
           invalidEscape
         }
     }
+  }
+
+  // Parses the four hex digits of a UTF-16 escape, t is after the u.
+  private def parseUtf16Escape(t: StringIterator): Int = {
+    var r = 0
+    var i = 0
+    while (i < 4) {
+      val v = if (t.more()) Utils.unhex(t.pop()) else -1
+      if (v < 0) {
+        throw new PatternSyntaxException(
+          ERR_INVALID_ESCAPE,
+          t.str,
+          t.pos() - 1
+        )
+      }
+      r = r * 16 + v
+      i += 1
+    }
+    r
   }
 
   // parseClassChar parses a character class character and returns it.

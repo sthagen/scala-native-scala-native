@@ -1,5 +1,6 @@
 #if defined(SCALANATIVE_GC_COMMIX)
 
+#include "shared/GCHooks.h"
 #include <stdlib.h>
 #include <stdio.h>
 #include "Heap.h"
@@ -21,60 +22,18 @@
 #include <time.h>
 #include <inttypes.h>
 #include "WeakReferences.h"
+#include "immix_commix/References.h"
 #include "immix_commix/Synchronizer.h"
-
-extern void *scalanative_createOutOfMemoryError(void);
-__attribute__((noreturn)) extern void scalanative_throw(void *obj);
-__attribute__((noreturn)) extern void
-scalanative_throwOutOfMemoryErrorFallback(void);
-
-void Heap_exitWithOutOfMemory(const char *details) {
-    GC_LOG_ERROR("Out of heap space %s", details);
-    StackTrace_PrintStackTrace();
-    fflush(stdout);
-    // _Exit rather than exit: Heap_Grow holds the blockAllocator lock here, and
-    // exit() would run shutdown hooks on a spawned thread whose
-    // MutatorThread_init blocks on that same lock, hanging the process.
-    _Exit(1);
-}
-
-bool Heap_isGrowingPossible(Heap *heap, uint32_t incrementInBlocks) {
-    return heap->blockCount + incrementInBlocks <= heap->maxBlockCount;
-}
-
-size_t Heap_getMemoryLimit() {
-    size_t memorySize = getMemorySize();
-    if ((uint64_t)memorySize > MAX_HEAP_SIZE) {
-        return (size_t)MAX_HEAP_SIZE;
-    } else {
-        return memorySize;
-    }
-}
-
-size_t Heap_getMemoryUsed(Heap *heap) { return heap->heapSize; }
-
-/**
- * Maps `MAX_SIZE` of memory and returns the first address aligned on
- * `alignement` mask
- */
-word_t *Heap_mapAndAlign(size_t memoryLimit, size_t alignmentSize) {
-    assert(alignmentSize % WORD_SIZE == 0);
-    word_t *heapStart = memoryMap(memoryLimit);
-    size_t alignmentMask = ~(alignmentSize - 1);
-    // Heap start not aligned on
-    if (((word_t)heapStart & alignmentMask) != (word_t)heapStart) {
-        word_t *previousBlock = (word_t *)((word_t)heapStart & alignmentMask);
-        heapStart = previousBlock + alignmentSize / WORD_SIZE;
-    }
-    return heapStart;
-}
 
 #ifdef ENABLE_GC_STATS
 INLINE Stats *Heap_createMutatorStats(void) {
     char *statsFile = Settings_StatsFileName();
     if (statsFile != NULL) {
         Stats *stats = malloc(sizeof(Stats));
-        Stats_Init(stats, statsFile, MUTATOR_THREAD_ID);
+        if (!Stats_Init(stats, statsFile, MUTATOR_THREAD_ID)) {
+            free(stats);
+            return NULL;
+        }
         return stats;
     } else {
         return NULL;
@@ -88,7 +47,10 @@ INLINE Stats *Heap_createStatsForThread(int id) {
         char *threadSpecificFile = (char *)malloc(len);
         snprintf(threadSpecificFile, len, "%s.t%d", statsFile, id);
         Stats *stats = malloc(sizeof(Stats));
-        Stats_Init(stats, threadSpecificFile, (uint8_t)id);
+        if (!Stats_Init(stats, threadSpecificFile, (uint8_t)id)) {
+            free(stats);
+            return NULL;
+        }
         return stats;
     } else {
         return NULL;
@@ -142,6 +104,7 @@ void Heap_Init(Heap *heap, size_t minHeapSize, size_t maxHeapSize) {
     atomic_init(&heap->emergencyBlockClaimed, false);
     heap->maxMarkTimeRatio = Settings_MaxMarkTimeRatio();
     heap->minFreeRatio = Settings_MinFreeRatio();
+    heap->maxFreeRatio = Settings_MaxFreeRatio();
     atomic_init(&heap->growAfterCollection, false);
 
     // reserve space for block headers
@@ -270,35 +233,16 @@ bool Heap_BeginEmergencyAllocation(Heap *heap) {
     return true;
 }
 
-void Heap_RefillEmergencyBlock(Heap *heap) {
-    if (heap->emergencyBlockStart != NULL)
-        return;
-
-    BlockMeta *block = BlockAllocator_GetFreeBlock(&blockAllocator);
-    if (block == NULL)
-        return;
-
-    heap->emergencyBlockMeta = block;
-    heap->emergencyBlockStart =
-        BlockMeta_GetBlockStart(heap->blockMetaStart, heap->heapStart, block);
-    BlockMeta_SetFlag(block, block_reserved);
-    atomic_store_explicit(&heap->emergencyBlockClaimed, false,
-                          memory_order_release);
-}
-
-void Heap_ThrowOutOfMemory(Heap *heap) {
-    if (!Heap_BeginEmergencyAllocation(heap)) {
-        scalanative_throwOutOfMemoryErrorFallback();
-    }
-    void *error = scalanative_createOutOfMemoryError();
-    scalanative_throw(error);
-}
-
-bool Heap_Collect(Heap *heap, bool allowHeapGrowth) {
+bool Heap_Collect(Heap *heap, bool allowHeapGrowth, bool clearSoftReferences) {
+    SpillCalleeSavedRegisters();
     MutatorThread *mutatorThread = currentMutatorThread;
+    // Stopping the other mutators and finishing the previous sweep are part
+    // of the pause.
+    Stats_RecordTime(Stats_OrNull(heap->stats), request_ns);
 #ifdef SCALANATIVE_MULTITHREADING_ENABLED
     if (!Synchronizer_acquire())
         return false;
+    Stats_RecordTime(Stats_OrNull(heap->stats), stopped_ns);
     while (!Sweeper_IsSweepDone(heap)) {
         // Unlock mutator threads list to allow registration of new threads
         // WriteLock has higher priority then ReadLock - it does NOT wait until
@@ -314,7 +258,12 @@ bool Heap_Collect(Heap *heap, bool allowHeapGrowth) {
 #else
     MutatorThread_switchState(currentMutatorThread,
                               GC_MutatorThreadState_Unmanaged);
-    assert(Sweeper_IsSweepDone(heap));
+    Stats_RecordTime(Stats_OrNull(heap->stats), stopped_ns);
+    // GC sweep workers also run in a single-mutator build. Explicit System.gc
+    // can arrive before the preceding concurrent sweep finishes; starting a
+    // new mark/sweep cycle then would race with its allocator metadata updates.
+    while (!Sweeper_IsSweepDone(heap))
+        thread_yield();
 #endif
     // Stored before the phase change, so the sweeping thread sees it.
     atomic_store_explicit(&heap->growAfterCollection, allowHeapGrowth,
@@ -322,14 +271,20 @@ bool Heap_Collect(Heap *heap, bool allowHeapGrowth) {
     heap->gcCollectionStart_ns = Time_current_nanos();
     Stats *stats = Stats_OrNull(heap->stats);
     Stats_CollectionStarted(stats);
+    Stats_RecordEvent(stats, event_stop_mutators, request_ns, stopped_ns);
+    Stats_RecordEvent(stats, event_wait_sweep, stopped_ns,
+                      heap->gcCollectionStart_ns);
 #ifdef GC_ASSERTIONS
     Sweeper_ClearIsSwept(heap);
     Sweeper_AssertIsConsistent(heap);
 #endif
+    References_StartCollection(clearSoftReferences);
+    GCHooks_markStarted();
     Phase_StartMark(heap);
     Marker_MarkRoots(heap, stats);
     Marker_MarkUntilDone(heap, stats);
     Phase_MarkDone(heap);
+    GCHooks_markCompleted();
     Stats_RecordEvent(stats, event_mark, heap->mark.currentStart_ns,
                       heap->mark.currentEnd_ns);
     Phase_Nullify(heap, stats);
@@ -345,26 +300,27 @@ bool Heap_Collect(Heap *heap, bool allowHeapGrowth) {
 }
 
 bool Heap_shouldGrow(Heap *heap) {
-    uint32_t freeBlockCount = (uint32_t)blockAllocator.freeBlockCount;
+    // Not net of the blocks mutators took during the concurrent sweep.
+    uint32_t freeBlockCount = (uint32_t)blockAllocator.sweptFreeBlockCount;
     uint32_t blockCount = heap->blockCount;
-    uint32_t recycledBlockCount = 0;
-    MutatorThreads_foreach(mutatorThreads, node) {
-        recycledBlockCount += node->value->allocator.recycledBlockCount;
-    }
+    uint32_t recycledBlockCount = (uint32_t)blockAllocator.recycledBlockCount;
     uint32_t unavailableBlockCount =
         blockCount - (freeBlockCount + recycledBlockCount);
 
-    GC_LOG_DEBUG("Max mark time ratio: %lf, Min free ratio: %lf, "
-                 "Block count: %" PRIu32 ", Unavailable: %" PRIu32
-                 ", Free: %" PRIu32 ", Recycled: %" PRIu32,
-                 heap->maxMarkTimeRatio, heap->minFreeRatio, blockCount,
-                 unavailableBlockCount, freeBlockCount, recycledBlockCount);
+    GC_LOG_DEBUG(
+        "Max mark time ratio: %lf, Min free ratio: %lf, "
+        "Max free ratio: %lf, Block count: %" PRIu32 ", Unavailable: %" PRIu32
+        ", Free: %" PRIu32 ", Recycled: %" PRIu32,
+        heap->maxMarkTimeRatio, heap->minFreeRatio, heap->maxFreeRatio,
+        blockCount, unavailableBlockCount, freeBlockCount, recycledBlockCount);
 
     uint64_t timeInMark = heap->mark.currentEnd_ns - heap->mark.currentStart_ns;
     uint64_t timeTotal = heap->mark.currentEnd_ns - heap->mark.lastEnd_ns;
 
-    return timeInMark >= heap->maxMarkTimeRatio * timeTotal ||
-           freeBlockCount < heap->minFreeRatio * blockCount ||
+    // Growing does not shorten marking; skip it while the heap is mostly free
+    bool markTooLong = timeInMark >= heap->maxMarkTimeRatio * timeTotal &&
+                       freeBlockCount < heap->maxFreeRatio * blockCount;
+    return markTooLong || freeBlockCount < heap->minFreeRatio * blockCount ||
            (unavailableBlockCount > blockCount * MAX_UNAVAILABLE_RATIO &&
             freeBlockCount <
                 blockCount * MIN_FREE_RATIO_TO_DEFER_UNAVAILABLE_GROWTH);
@@ -439,12 +395,6 @@ bool Heap_TryGrow(Heap *heap, uint32_t incrementInBlocks) {
     BlockAllocator_Release(&blockAllocator);
     mutex_unlock(&heap->sweep.growMutex);
     return true;
-}
-
-void Heap_Grow(Heap *heap, uint32_t incrementInBlocks) {
-    if (!Heap_TryGrow(heap, incrementInBlocks)) {
-        Heap_exitWithOutOfMemory("grow heap");
-    }
 }
 
 #endif

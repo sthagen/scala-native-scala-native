@@ -24,6 +24,8 @@ object BinaryIncompatibilities {
     exclude[MissingTypesProblem]("scala.scalanative.nir.Attrs$"),
     // since 0.4.10 - incorrectlly defined 
     exclude[DirectMissingMethodProblem]("scala.scalanative.nir.Global#None.member"),
+    // Internal state of the NIR writer, not meant for subclasses
+    exclude[DirectMissingMethodProblem]("scala.scalanative.nir.serialization.InternedBinarySectionWriter.entries"),
   )
 
   final val Tools: Filters = Seq(
@@ -49,16 +51,27 @@ object BinaryIncompatibilities {
   )
 
   final val NativeLib = Seq(
+    // Internal error-prefix constants were inlined to avoid Windows LTO symbols.
+    exclude[MissingClassProblem]("scala.scalanative.runtime.StringConstants"),
+    exclude[MissingClassProblem]("scala.scalanative.runtime.StringConstants$"),
     exclude[MissingClassProblem]("scala.scalanative.runtime.rtti*"),
+    // Experimental API
+    exclude[Problem]("scala.scalanative.memory.SafeZone*"),
+    exclude[Problem]("scala.scalanative.runtime.SafeZoneAllocator*"),
     exclude[Problem]("scala.scalanative.runtime.Backtrace*"),
     exclude[Problem]("scala.scalanative.runtime.dwarf.DWARF*"),
     exclude[Problem]("scala.scalanative.runtime.StackTraceElement*"),
     exclude[ReversedMissingMethodProblem]("scala.scalanative.runtime.NativeThread.companion"),
     exclude[ReversedMissingMethodProblem]("scala.scalanative.runtime.NativeThread.stackSize"),
+    // Internal carrier state.
+    exclude[ReversedMissingMethodProblem]("scala.scalanative.runtime.NativeThread.carrierCompensationSuppressed()Boolean"),
+    exclude[ReversedMissingMethodProblem]("scala.scalanative.runtime.NativeThread.carrierCompensationSuppressed_=(Boolean)Unit"),
     exclude[ReversedMissingMethodProblem]("scala.scalanative.runtime.NativeThread#Companion.defaultOSStackSize"),
+    exclude[ReversedMissingMethodProblem]("scala.scalanative.runtime.VirtualThread.doParkCarrierForMonitorWait"),
     exclude[Problem]("scala.scalanative.runtime._Class.*"),
     exclude[Problem]("scala.scalanative.runtime.unwind.*"),
     exclude[DirectMissingMethodProblem]("scala.scalanative.unsafe.package.toCWideStringImpl"),
+    exclude[DirectMissingMethodProblem]("scala.scalanative.runtime.Continuations.continuationExceptionToFailure"),
     // Thread start now passes NativeThread instead of a raw Ptr.
     exclude[IncompatibleMethTypeProblem]("scala.scalanative.runtime.GC.pthread_create(scala.scalanative.unsafe.Ptr,scala.scalanative.unsafe.Ptr,scala.scalanative.unsafe.CFuncPtr1,scala.scalanative.unsafe.Ptr)Int"),
     exclude[IncompatibleMethTypeProblem]("scala.scalanative.runtime.GC.CreateThread(scala.scalanative.unsafe.Ptr,scala.scalanative.unsigned.USize,scala.scalanative.unsafe.CFuncPtr1,scala.scalanative.unsafe.Ptr,scala.scalanative.unsigned.UInt,scala.scalanative.unsafe.Ptr)scala.scalanative.unsafe.Ptr"),

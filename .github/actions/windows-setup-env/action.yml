@@ -7,36 +7,34 @@ inputs:
   java-version:
     description: "Java version to use in tests"
     default: "25"
+  # The image's MSVC STL may require a newer Clang than the preinstalled LLVM
   llvm-version:
-    description: "LLVM version to use"
-    default: "20.1.4"
-outputs:
-  vcpkg-dir:
-    description: "Directory containing installed libraries"
-    value: ${{steps.resolve-env.outputs.VcpkgLibs}}
+    description: "LLVM release installed from llvm-project, the runner's preinstalled LLVM when empty"
+    default: "22.1.8"
 runs:
   using: "composite"
   steps:
-    - uses: coursier/cache-action@v8
+    - uses: coursier/cache-action@ee0650f98295f27a505e4bfd284c9bfaa913a465 # v9.0.1
+      # Only main saves, so PR caches don't evict main's
+      with:
+        cacheMode: ${{ github.ref != 'refs/heads/main' && 'read' || '' }}
+    - name: Avoid Maven Central rate limits
+      shell: bash
+      run: scripts/ci/coursier-env.sh "$RUNNER_TEMP" >> "$GITHUB_ENV"
     - uses: coursier/setup-action@v3
+      env:
+        # sbt's app descriptor names repo1 itself
+        COURSIER_MIRRORS: ${{ github.workspace }}/.github/coursier-mirrors.properties
       with:
         jvm: ${{inputs.java-version}}
         apps: sbt
 
-    # We need to set proper Pagefile limits in advance.
-    # GitHub actions default page file size is quite small,
-    # it's not enough to run all tests, especially when using None GC.
-    # We've observed that on Unix memory management is less strict,
-    # you can reserve more memory than it's physically possible.
-    # On Windows however you need to reserve/commit memory in advance -
-    # it does not matter whether it would be used or not, the amount of all
-    # reserved memory cannot exceed the amount of physically available storage.
+    # On Windows all committed memory must fit in RAM plus the pagefile.
+    # The default pagefile (about 3GB) is too small for the tests, mostly with None GC.
     - name: Configure Pagefile
-      uses: al-cheb/configure-pagefile-action@v1.5
-      with:
-        minimum-size: 4GB
-        maximum-size: 12GB
-        disk-root: "C:"
+      shell: powershell
+      run: |
+        & "${{ github.workspace }}/scripts/ci/windows/configure-pagefile.ps1" -MinimumSize 4GB -MaximumSize 12GB -DiskRoot 'C:'
 
     #Prepare environment, clang needs to be installed
     #Compilation on MSVC needs c++14 or higher and expects llvm 11.0.0 or newer
@@ -45,7 +43,6 @@ runs:
       id: resolve-env
       shell: pwsh
       run: |
-        "ProgramFiles=${env:ProgramFiles}" >> $env:GITHUB_OUTPUT
         "LocalAppData=${env:LocalAppData}" >> $env:GITHUB_OUTPUT
         "UserProfile=${env:UserProfile}" >> $env:GITHUB_OUTPUT
         $vcpkgRoot = $env:VCPKG_INSTALLATION_ROOT
@@ -57,63 +54,14 @@ runs:
         "VcpkgLibs=$vcpkgLibs" >> $env:GITHUB_OUTPUT
         if ("${{inputs.scala-version}}".StartsWith("2.")) {
           echo ("project-version=" + ("${{inputs.scala-version}}".Split(".")[0, 1] -join "_")) >> $env:GITHUB_ENV
-        } elseif ("${{inputs.scala-version}}".StartsWith("3-next")) {
-          echo ("project-version=3_next") >> $env:GITHUB_ENV
         } else {
           echo "project-version=3" >> $env:GITHUB_ENV
         }
 
-    - name: Cache dependencies
-      id: cache-deps
-      uses: actions/cache@v5
+    - uses: ./.github/actions/windows-llvm-setup
       with:
-        path: |
-          ${{steps.resolve-env.outputs.ProgramFiles}}\LLVM\
-        key: llvm-${{ inputs.llvm-version }}
-
-    # Install LLVM in case if cache is missing
-    - name: Install LLVM
-      shell: pwsh
-      run: |
-        $retryCount = 3
-        $retryDelay = 5  # seconds
-
-        function InstallLLVM {
-            Write-Host "Attempting to install LLVM (try $($retryCount + 1 - $global:retryAttempt) of $($retryCount + 1))..."
-            choco install llvm --version=${{ inputs.llvm-version }} --allow-downgrade --force
-        }
-
-        # Attempt to install LLVM with retries
-        for ($global:retryAttempt = 1; $global:retryAttempt -le $retryCount; $global:retryAttempt++) {
-            try {
-                InstallLLVM
-                Write-Host "LLVM installation successful!"
-                break  # Exit the loop if installation is successful
-            } catch {
-                Write-Host "Error installing LLVM: $_"
-                if ($global:retryAttempt -lt $retryCount) {
-                    Write-Host "Retrying in $retryDelay seconds..."
-                    Start-Sleep -Seconds $retryDelay
-                } else {
-                    Write-Host "Maximum retry attempts reached. Exiting."
-                    exit 1
-                }
-            }
-        }
-
-    - name: Expose LLVM to Scala Native (PATH and LLVM_BIN)
-      shell: pwsh
-      run: |
-        $llvmBin = Join-Path (Join-Path $env:ProgramFiles 'LLVM') 'bin'
-        $clang = Join-Path $llvmBin 'clang.exe'
-        if (Test-Path -LiteralPath $clang) {
-          Add-Content -Path $env:GITHUB_ENV -Value "LLVM_BIN=$llvmBin"
-          $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          $verLine = (& $clang --version | Select-Object -First 1)
-          Write-Host "Using toolchain: $verLine"
-        } else {
-          Write-Host "::warning::No clang.exe under $llvmBin; set LLVM_BIN on the step if needed."
-        }
+        version: ${{ inputs.llvm-version }}
+        architecture: x64
 
     - name: Exclude workspace from Windows Defender
       shell: pwsh
@@ -147,30 +95,9 @@ runs:
       shell: pwsh
       run: vcpkg install bdwgc zlib --triplet=x64-windows-static
 
-    # madler zlib 1.3+ CMake installs the static archive as zs.lib (OUTPUT_NAME
-    # z + Windows static suffix s). javalib uses @link("zlib") -> zlib.lib.
-    - name: Normalize vcpkg zlib.lib name for linking
+    - name: Expose libraries to Scala Native builds
       shell: pwsh
       run: |
-        $libDir = Join-Path '${{ steps.resolve-env.outputs.VcpkgLibs }}' 'lib'
-        $zs = Join-Path $libDir 'zs.lib'
-        $zlib = Join-Path $libDir 'zlib.lib'
-        if (-not (Test-Path -LiteralPath $zlib) -and (Test-Path -LiteralPath $zs)) {
-          Copy-Item -LiteralPath $zs -Destination $zlib
-          Write-Host "Installed zlib.lib (copy of zs.lib) for @link(zlib)"
-        } elseif (Test-Path -LiteralPath $zlib) {
-          Write-Host "zlib.lib already present"
-        } else {
-          Write-Error "Neither zlib.lib nor zs.lib in $libDir"
-          exit 1
-        }
+        & "${{ github.workspace }}/scripts/ci/windows/expose-vcpkg-libs.ps1" -VcpkgLibs '${{ steps.resolve-env.outputs.VcpkgLibs }}'
 
-    - name: Verify vcpkg static libs
-      shell: pwsh
-      run: |
-        $zlib = Join-Path '${{ steps.resolve-env.outputs.VcpkgLibs }}' 'lib\zlib.lib'
-        if (-not (Test-Path -LiteralPath $zlib)) {
-          Write-Error "Missing '$zlib' (javalib links zlib.lib). VcpkgLibs='${{ steps.resolve-env.outputs.VcpkgLibs }}'"
-          exit 1
-        }
-        Write-Host "OK: $zlib"
+    - uses: ./.github/actions/sbt-warmup

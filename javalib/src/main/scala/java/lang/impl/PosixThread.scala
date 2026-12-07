@@ -15,7 +15,6 @@ import scala.scalanative.posix.sched._
 import scala.scalanative.posix.schedOps._
 import scala.scalanative.posix.sys.types._
 import scala.scalanative.posix.time._
-import scala.scalanative.posix.timeOps._
 import scala.scalanative.posix.unistd._
 import scala.scalanative.runtime.Intrinsics.classFieldRawPtr
 import scala.scalanative.runtime._
@@ -24,7 +23,8 @@ import scala.scalanative.unsigned._
 
 private[java] class PosixThread(
     val thread: Thread,
-    userDefinedStackSize: scala.Long
+    userDefinedStackSize: scala.Long,
+    override protected val isExternalThread: Boolean = false
 ) extends NativeThread {
   import NativeThread._
   import PosixThread._
@@ -53,25 +53,38 @@ private[java] class PosixThread(
   // index of currently used condition
   @volatile private var conditionIdx = ConditionUnset
   @volatile private var terminated = false
+  // See UnparkGuard. Not private: classFieldRawPtr needs the field kept.
+  @volatile private[impl] var unparkGuard: Int = 0
 
   if (isMultithreadingEnabled) {
     // Init locks/conditions before starting the thread
-    checkStatus("mutex init") {
-      pthread_mutex_init(lock, mutexAttr)
-    }
-    checkStatus("relative time condition init") {
-      pthread_cond_init(
-        condition(ConditionRelativeIdx),
-        conditionRelativeCondAttr
-      )
-    }
-    checkStatus("absolute time condition init") {
-      pthread_cond_init(condition(ConditionAbsoluteIdx), null)
+    var mutexReady, relativeReady = false
+    try {
+      checkStatus("mutex init") {
+        pthread_mutex_init(lock, mutexAttr)
+      }
+      mutexReady = true
+      checkStatus("relative time condition init") {
+        pthread_cond_init(
+          condition(ConditionRelativeIdx),
+          conditionRelativeCondAttr
+        )
+      }
+      relativeReady = true
+      checkStatus("absolute time condition init") {
+        pthread_cond_init(condition(ConditionAbsoluteIdx), null)
+      }
+    } catch {
+      case ex: Throwable =>
+        if (relativeReady) pthread_cond_destroy(condition(ConditionRelativeIdx))
+        if (mutexReady) pthread_mutex_destroy(lock)
+        throw ex
     }
   }
 
   private val handle: pthread_t =
     if (isMainThread) 0.toUSize // main thread
+    else if (isExternalThread) pthread_self()
     else if (!isMultithreadingEnabled)
       throw new LinkageError(
         "Multithreading support disabled - cannot create new threads"
@@ -105,12 +118,11 @@ private[java] class PosixThread(
 
   override def onTermination(): Unit = {
     if (isMultithreadingEnabled) {
-      this.synchronized {
-        terminated = true
-        pthread_cond_destroy(condition(0))
-        pthread_cond_destroy(condition(1))
-        pthread_mutex_destroy(lock)
-      }
+      terminated = true
+      UnparkGuard.close(unparkGuardAtomic)
+      pthread_cond_destroy(condition(0))
+      pthread_cond_destroy(condition(1))
+      pthread_mutex_destroy(lock)
     }
     super.onTermination()
   }
@@ -143,6 +155,9 @@ private[java] class PosixThread(
       time: Long, // if isAbsolute millis else nanos.
       isAbsolute: Boolean
   ): Unit = if (isMultithreadingEnabled) {
+    // Only the owner thread parks. After onTermination destroyed the mutex,
+    // monitor contention can still park here; Bionic aborts on that trylock.
+    if (terminated) return
     // fast-path check, return if can skip parking
     if (counterAtomic.exchange(0) > 0) return
     // Avoid parking if there's an interrupt pending
@@ -151,68 +166,116 @@ private[java] class PosixThread(
     if (time < 0 || (isAbsolute && time == 0)) return
     val absTime = stackalloc[timespec]()
     if (time > 0) toAbsoluteTime(absTime, time, isAbsolute)
-    // Interference with ongoing unpark
-    if (pthread_mutex_trylock(lock) != 0) return
-
-    // Preserve WaitingOnMonitorEnter so Thread.getState() reports BLOCKED for
-    // threads blocked in monitor enter (ObjectMonitor.enterMonitor).
-    var wasWaitingOnMonitorEnter = false
-    try {
-      if (counter > 0) { // no wait needed
-        counter = 0
-        return
+    val parkedState =
+      if (time == 0) State.ParkedWaiting
+      else State.ParkedWaitingTimed
+    // Compensation may call unpark on this thread, so run it outside `lock`.
+    // State wrappers can allocate closures and box their results as well.
+    withCarrierCompensation[Unit] {
+      withState[Unit](parkedState) {
+        parkLocked(time, isAbsolute, absTime)
       }
-
-      assert(
-        conditionIdx == ConditionUnset,
-        s"condition idx: $conditionIdx, expected=$ConditionUnset"
-      )
-      wasWaitingOnMonitorEnter =
-        state == NativeThread.State.WaitingOnMonitorEnter
-      if (time == 0) {
-        conditionIdx = ConditionRelativeIdx
-        if (!wasWaitingOnMonitorEnter)
-          state = NativeThread.State.ParkedWaiting
-        val status = pthread_cond_wait(condition(conditionIdx), lock)
-        assert(
-          status == 0 ||
-            (isMac && status == ETIMEDOUT),
-          "park, wait"
-        )
-      } else {
-        conditionIdx =
-          if (isAbsolute) ConditionAbsoluteIdx else ConditionRelativeIdx
-        if (!wasWaitingOnMonitorEnter)
-          state = NativeThread.State.ParkedWaitingTimed
-        val status =
-          pthread_cond_timedwait(condition(conditionIdx), lock, absTime)
-        assert(status == 0 || status == ETIMEDOUT, "park, timed-wait")
-      }
-
-      conditionIdx = ConditionUnset
-      counter = 0
-    } finally {
-      state =
-        if (wasWaitingOnMonitorEnter) NativeThread.State.WaitingOnMonitorEnter
-        else NativeThread.State.Running
-      val status = pthread_mutex_unlock(lock)
-      assert(status == 0, "park, unlock")
-      atomic_thread_fence(memory_order_seq_cst)
     }
   }
 
+  private def parkLocked(
+      time: Long,
+      isAbsolute: Boolean,
+      absTime: Ptr[timespec]
+  ): Unit = {
+    val relative = time == 0 || !isAbsolute
+    val index =
+      if (relative) ConditionRelativeIdx
+      else ConditionAbsoluteIdx
+    val waitCondition =
+      if (relative) relativeCondition
+      else absoluteCondition
+    var previousCondition = ConditionUnset
+    var waitStatus = 0
+    var unlockStatus = 0
+
+    // Interference with ongoing unpark
+    if (pthread_mutex_trylock(lock) != 0) return
+
+    // No managed allocations while holding the park mutex. Even an assert's
+    // by-name message can allocate and synchronously run a GC callback which
+    // unparks this thread, taking its Scala monitor before this mutex.
+    try {
+      if (counter > 0) { // no wait needed
+        counter = 0
+      } else {
+        previousCondition = conditionIdx
+        if (previousCondition == ConditionUnset) {
+          conditionIdx = index
+          if (time == 0)
+            waitStatus = pthread_cond_wait(waitCondition, lock)
+          else
+            waitStatus = pthread_cond_timedwait(waitCondition, lock, absTime)
+          conditionIdx = ConditionUnset
+          counter = 0
+        }
+      }
+    } finally {
+      unlockStatus = pthread_mutex_unlock(lock)
+      atomic_thread_fence(memory_order_seq_cst)
+    }
+
+    checkParkStatus(unlockStatus, "park, unlock")
+    checkConditionIndex(previousCondition)
+    checkParkStatus(
+      waitStatus,
+      if (time == 0) "park, wait" else "park, timed-wait",
+      timeoutAllowed = if (isApple) true else time > 0
+    )
+  }
+
   override def unpark(): Unit = if (isMultithreadingEnabled) {
-    if (terminated) return
-    this.synchronized {
-      if (terminated) return
-      pthread_mutex_lock(lock)
+    val guard = unparkGuardAtomic
+    if (!UnparkGuard.tryEnter(guard)) return
+    val index =
+      try withoutCarrierCompensation[Int](signalUnpark())
+      finally UnparkGuard.exit(guard)
+    checkConditionIndex(index, waitingAllowed = true)
+  }
+
+  // Returns the condition index seen under the park mutex.
+  private def signalUnpark(): Int = {
+    pthread_mutex_lock(lock)
+    try {
       val s = counter
       counter = 1
       val index = conditionIdx
-      if (s < 1 && index != ConditionUnset)
-        pthread_cond_signal(condition(index))
+      if (s < 1 && index >= ConditionRelativeIdx && index <= ConditionAbsoluteIdx) {
+        val waitCondition =
+          if (index == ConditionRelativeIdx) relativeCondition
+          else absoluteCondition
+        // Keep this branch returning Unit; Scala 2 otherwise boxes the result.
+        val _ = pthread_cond_signal(waitCondition)
+      }
+      index
+    } finally {
       pthread_mutex_unlock(lock)
     }
+  }
+
+  // Strict arguments and deferred checks keep both closure creation and error
+  // construction outside the pthread mutex regions.
+  private def checkParkStatus(
+      status: CInt,
+      operation: String,
+      timeoutAllowed: Boolean = false
+  ): Unit =
+    if (status != 0 && (!timeoutAllowed || status != ETIMEDOUT))
+      throw new AssertionError(s"$operation: status=$status")
+
+  private def checkConditionIndex(
+      index: Int,
+      waitingAllowed: Boolean = false
+  ): Unit = {
+    val valid =
+      index == ConditionUnset ||
+        (waitingAllowed && (index == ConditionRelativeIdx || index == ConditionAbsoluteIdx))
+    if (!valid) throw new AssertionError(s"unexpected condition idx: $index")
   }
 
   override def sleep(millis: Long): Unit =
@@ -238,13 +301,13 @@ private[java] class PosixThread(
       fds.events = POLLIN.toShort
 
       try
-        while (millis > 0) {
-          state = State.ParkedWaitingTimed
-          poll(fds, 1.toUInt, (millis min Int.MaxValue).toInt)
-          state = State.Running
-          if (Thread.interrupted()) throw new InterruptedException()
+        withState(State.ParkedWaitingTimed) {
+          while (millis > 0) {
+            poll(fds, 1.toUInt, (millis min Int.MaxValue).toInt)
+            if (Thread.interrupted()) throw new InterruptedException()
 
-          millis = deadline - System.currentTimeMillis()
+            millis = deadline - System.currentTimeMillis()
+          }
         }
       finally this.sleepInterruptEvent = UnsetEvent
     } finally {
@@ -269,9 +332,7 @@ private[java] class PosixThread(
     val requestedTime = stackalloc[timespec]()
     fillTimespec(requestedTime, millis, nanos)
 
-    state = State.ParkedWaitingTimed
-    doSleep(requestedTime)
-    state = State.Running
+    withState(State.ParkedWaitingTimed)(doSleep(requestedTime))
   }
 
   override def sleepNanos(nanos: Int): Unit = {
@@ -291,6 +352,10 @@ private[java] class PosixThread(
 
   @alwaysinline private def counterAtomic = new AtomicInt(
     fromRawPtr(classFieldRawPtr(this, "counter"))
+  )
+
+  @alwaysinline private def unparkGuardAtomic = new AtomicInt(
+    fromRawPtr(classFieldRawPtr(this, "unparkGuard"))
   )
 
   @inline private def priorityMapping(
@@ -326,23 +391,34 @@ private[java] class PosixThread(
   final val NanosInMillisecond = 1000000L
   final val NanosInSecond = 1000000000L
 
+  // Monitors wait here while SizeCache may be initializing, so timespec fields
+  // are accessed raw: boxing a CLong would read its null cache.
+  @alwaysinline private def nanosField(ts: RawPtr): RawPtr =
+    Intrinsics.elemRawPtr(ts, Intrinsics.sizeOf[CLong])
+
+  private def storeTimespec(
+      timespec: Ptr[timespec],
+      seconds: Long,
+      nanos: Long // pre-condition: in range [0, 2 * NanosInSecond)
+  ) = {
+    val carry = if (nanos >= NanosInSecond) 1L else 0L
+    val ts = toRawPtr(timespec)
+    Intrinsics.storeRawSize(ts, Intrinsics.castLongToRawSize(seconds + carry))
+    Intrinsics.storeRawSize(
+      nanosField(ts),
+      Intrinsics.castLongToRawSize(nanos - carry * NanosInSecond)
+    )
+  }
+
   private def fillTimespec(
       timespec: Ptr[timespec],
       millis: Long, // Only two callers; each guarantees >= 0
       nanos: Long // pre-condition: in range [0, NanosInSecond)
-  ) = {
-    timespec.tv_sec = (millis / MillisInSecond).toSize
-
-    val remainderNanos = (millis % MillisInSecond) * NanosInMillisecond
-    val sumNanos = remainderNanos + nanos
-
-    timespec.tv_nsec =
-      if (sumNanos < NanosInSecond) sumNanos.toSize
-      else {
-        timespec.tv_sec += 1 // never overflows
-        (sumNanos - NanosInSecond).toSize
-      }
-  }
+  ) = storeTimespec(
+    timespec,
+    millis / MillisInSecond,
+    (millis % MillisInSecond) * NanosInMillisecond + nanos
+  )
 
   private def calculateRelativeTime(
       abstime: Ptr[timespec],
@@ -362,21 +438,18 @@ private[java] class PosixThread(
      * 292,277,266,000 years or so from now.
      */
 
-    val totalSeconds = now.tv_sec + seconds.toSize
+    val nowRaw = toRawPtr(now)
+    val totalSeconds =
+      Intrinsics.castRawSizeToLong(Intrinsics.loadRawSize(nowRaw)) + seconds
+    val nowNanos =
+      Intrinsics.castRawSizeToLong(Intrinsics.loadRawSize(nanosField(nowRaw)))
 
-    abstime.tv_sec =
+    storeTimespec(
+      abstime,
       if (totalSeconds >= 0) totalSeconds
-      else jl.Long.MAX_VALUE.toSize // overflowed, so saturate
-
-    // result range: [0, 2 * NanosInSecond)
-    val totalNanos = now.tv_nsec + (timeout % NanosInSecond)
-
-    abstime.tv_nsec =
-      if (totalNanos < NanosInSecond) totalNanos.toSize
-      else {
-        abstime.tv_sec += 1 // can overflow in a few hundred billion years
-        (totalNanos - NanosInSecond).toSize
-      }
+      else jl.Long.MAX_VALUE, // overflowed, so saturate
+      nowNanos + (timeout % NanosInSecond)
+    )
   }
 
   private def toAbsoluteTime(
@@ -417,7 +490,7 @@ private[lang] object PosixThread extends NativeThread.Companion {
 
   // MacOS does not define `pthread_condattr_setclock`, use realtime (default) clocks instead
   val usesClockMonotonicCondAttr =
-    if (isMac || isFreeBSD) false
+    if (isApple || isFreeBSD) false
     else {
       if (isMultithreadingEnabled) {
         checkStatus("relative-time conditions attrs - set clock") {
@@ -432,7 +505,24 @@ private[lang] object PosixThread extends NativeThread.Companion {
   @alwaysinline def create(thread: Thread, stackSize: Long): PosixThread =
     new PosixThread(thread, stackSize)
 
-  @alwaysinline def yieldThread(): Unit = sched_yield()
+  def adoptCurrentThread(thread: Thread): PosixThread =
+    new PosixThread(thread, 0L, isExternalThread = true)
+
+  // sched_yield() depresses the priority of the thread, in the simulators of
+  // Apple platforms it costs a whole time slice (~10ms)
+  @alwaysinline def yieldThread(): Unit =
+    if (isAppleSimulator) mach.thread_switch(0.toUInt, 0, 0.toUInt)
+    else sched_yield()
+
+  @extern private object mach {
+    // thread_switch(MACH_PORT_NULL, SWITCH_OPTION_NONE, 0)
+    @blocking
+    def thread_switch(
+        thread: CUnsignedInt,
+        option: CInt,
+        time: CUnsignedInt
+    ): CInt = extern
+  }
 
   override lazy val defaultOSStackSize: Long = {
     if (!isMultithreadingEnabled) 0L
@@ -449,9 +539,9 @@ private[lang] object PosixThread extends NativeThread.Companion {
   // PosixThread class state
   @alwaysinline private def LockOffset = 0
   @alwaysinline private def ConditionsOffset = pthread_mutex_t_size.toInt
-  @alwaysinline private def ConditionUnset = -1
-  @alwaysinline private def ConditionRelativeIdx = 0
-  @alwaysinline private def ConditionAbsoluteIdx = 1
+  private final val ConditionUnset = -1
+  private final val ConditionRelativeIdx = 0
+  private final val ConditionAbsoluteIdx = 1
   private def StateSize =
     (pthread_mutex_t_size + pthread_cond_t_size * 2.toUInt).toInt
 

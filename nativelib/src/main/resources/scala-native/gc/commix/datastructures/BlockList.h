@@ -1,7 +1,7 @@
 #ifndef IMMIX_BLOCLIST_H
 #define IMMIX_BLOCLIST_H
 
-#include "../metadata/BlockMeta.h"
+#include "immix_commix/metadata/BlockMeta.h"
 #include <stdatomic.h>
 
 typedef struct {
@@ -15,6 +15,7 @@ typedef struct {
 
 void BlockList_Init(BlockList *blockList);
 void BlockList_Clear(BlockList *blockList);
+BlockMeta *BlockList_getNextBlock(word_t *blockMetaStart, BlockMeta *blockMeta);
 BlockMeta *BlockList_Pop(BlockList *blockList, word_t *blockMetaStart);
 BlockMeta *BlockList_PopOnlyThread(BlockList *blockList,
                                    word_t *blockMetaStart);

@@ -4,6 +4,7 @@ import org.junit.Assert._
 import org.junit.Assume._
 import org.junit.{BeforeClass, Test}
 
+import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.meta.LinktimeInfo._
 import scala.scalanative.posix.errno.errno
 import scala.scalanative.posix.locale._
@@ -17,8 +18,8 @@ object MonetaryTest {
   @BeforeClass
   def beforeClass(): Unit = {
     assumeTrue(
-      "monetary.scala is not implemented on Windows and OpenBSD",
-      !isWindows && !isOpenBSD
+      "monetary.scala is not implemented on Windows, OpenBSD, or Android",
+      !isWindows && !isOpenBSD && !LinktimeInfo.isAndroid
     )
   }
 }
@@ -26,7 +27,8 @@ object MonetaryTest {
 class MonetaryTest {
 
   @Test def strfmon_l_Using_en_US(): Unit =
-    if (!isWindows && !isOpenBSD) {
+    // The link-time guard also avoids referencing APIs absent from Bionic.
+    if (!isWindows && !isOpenBSD && !LinktimeInfo.isAndroid) {
       // musl reports newlocale(en_US) as successful but populates only
       // C-equivalent monetary data
       assumeFalse(
@@ -74,17 +76,23 @@ class MonetaryTest {
         assertNotEquals(s"strfmon_l() failed with errno: ${errno}\n", -1, n)
 
         val expected = if (Platform.isLinux()) {
-          "[ $**1234.57] [ USD **1,234.57]"
+          Seq("[ $**1234.57] [ USD **1,234.57]")
         } else if (Platform.isFreeBSD()) {
-          "[ **1234.57 ] [ **1234.57 ]"
+          // FreeBSD locale databases differ in currency symbols and spacing;
+          // en_US.UTF-8 also differs from the older en_US locale.
+          Seq(
+            "[ **1234.57 ] [ **1234.57 ]",
+            "[ **1234.57] [ **1234.57]",
+            "[ $**1234.57] [ USD**1,234.57]"
+          )
         } else {
-          "[ $**1234.57] [ USD**1,234.57]"
+          Seq("[ $**1234.57] [ USD**1,234.57]")
         }
 
-        assertEquals(
-          "Unexpected strfmon_l() result",
-          expected,
-          fromCString(buf)
+        val actual = fromCString(buf)
+        assertTrue(
+          s"Unexpected strfmon_l() result: $actual; expected one of $expected",
+          expected.contains(actual)
         )
 
       } finally {

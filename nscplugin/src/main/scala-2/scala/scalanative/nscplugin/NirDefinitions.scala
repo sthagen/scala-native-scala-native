@@ -55,6 +55,8 @@ trait NirDefinitions {
       getDecl(AtomicReferenceFieldUpdaterModule, TermName("newUpdater"))
 
     lazy val NameClass = getRequiredClass("scala.scalanative.unsafe.name")
+    lazy val ByAddressClass =
+      getRequiredClass("scala.scalanative.unsafe.byAddress")
     lazy val LinkClass = getRequiredClass("scala.scalanative.unsafe.link")
     lazy val LinkCppRuntimeClass = getRequiredClass(
       "scala.scalanative.unsafe.linkCppRuntime"
@@ -95,6 +97,8 @@ trait NirDefinitions {
       "scala.scalanative.unsafe.package"
     )
     lazy val ExternMethod = getMember(NativeModule, TermName("extern"))
+    lazy val ExternRedirectMethod =
+      getMember(NativeModule, TermName("externRedirect"))
 
     lazy val CQuoteClass = getRequiredClass(
       "scala.scalanative.unsafe.package$CQuote"
@@ -113,10 +117,10 @@ trait NirDefinitions {
       getRequiredClass("scala.scalanative.unsafe.CFuncPtr")
 
     lazy val NatBaseClass = (0 to 9).map { n =>
-      getRequiredClass("scala.scalanative.unsafe.Nat$_" + n)
+      getRequiredClass("scala.scalanative.unsafe.Nat._" + n)
     }
     lazy val NatDigitClass = (2 to 9).map { n =>
-      getRequiredClass("scala.scalanative.unsafe.Nat$Digit" + n)
+      getRequiredClass("scala.scalanative.unsafe.Nat.Digit" + n)
     }
 
     lazy val CStructClass = (0 to 22).map { n =>

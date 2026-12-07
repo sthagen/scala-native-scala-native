@@ -53,13 +53,12 @@ class PatternTest {
     pass("\\a", "\u0007") // alert (bell)
   }
 
-  @Ignore("not supported")
   @Test def characterClasses2(): Unit = {
     pass("\\0100", "\u0040") // 100 octal = 40 hex
     pass("\\xFF", "\u00FF")
     pass("\\uBEEF", "\uBEEF")
     pass("\\e", "\u001B") // escape
-    // control char \cx
+    pass("\\cZ", "\u001A") // control char
   }
 
   @Test def characterClasses(): Unit = {
@@ -253,12 +252,17 @@ class PatternTest {
     fail("[a-z&&[^m-p]]", "n")
   }
 
-  @Ignore("not supported")
-  @Test def predefinedCharacterClassesHorizontalAndVertical(): Unit = {
+  @Test def predefinedCharacterClassesHorizontal(): Unit = {
     pass("\\h", " ")
     pass("\\H", "a")
+    fail("\\h", "\n")
+  }
+
+  @Test def predefinedCharacterClassesVertical(): Unit = {
     pass("\\v", "\n")
+    pass("\\v", "\u2028")
     pass("\\V", "a")
+    fail("\\V", "\r")
   }
 
   @Ignore("not supported")
@@ -439,6 +443,23 @@ class PatternTest {
     syntax("foo(bar(foo)baz", "Unclosed group", 15)
     syntax("(?q)", "Unknown inline modifier", 2) // bad perl operator
     syntax("foo(foo)bar)baz", "Unmatched closing ')'", 10)
+  }
+
+  @Test def syntaxExceptionsIgnoreFlagPrefix(): Unit = {
+    val flags = Pattern.MULTILINE | Pattern.DOTALL | Pattern.UNIX_LINES
+    val e = assertThrows(
+      classOf[PatternSyntaxException],
+      Pattern.compile("ab[c", flags)
+    )
+    assertEquals("Unclosed character class", e.getDescription)
+    assertEquals("ab[c", e.getPattern)
+    assertEquals(3, e.getIndex)
+    val e2 = assertThrows(
+      classOf[PatternSyntaxException],
+      Pattern.compile("a++", Pattern.UNIX_LINES)
+    )
+    assertEquals("a++", e2.getPattern)
+    assertEquals(1, e2.getIndex)
   }
 
   private def syntax(pattern: String, description: String, index: Int): Unit = {

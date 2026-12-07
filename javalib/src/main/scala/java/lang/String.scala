@@ -14,7 +14,7 @@ import java.{lang => jl}
 import scala.annotation.{switch, tailrec}
 
 import scalanative.libc.string.memcmp
-import scalanative.runtime.{Intrinsics, toRawPtr}
+import scalanative.runtime.{Intrinsics, RawPtr, toRawPtr}
 import scalanative.unsafe._
 import scalanative.unsigned._
 
@@ -225,16 +225,16 @@ final class _String()
   }
 
   def compareToIgnoreCase(str: _String): Int = {
-    val end = Math.min(count, str.count)
-    var i = 0
-    while (i < end) {
-      val cmp = caseFold(this.charAt(i)) - caseFold(str.charAt(i))
-      if (cmp != 0) {
-        return cmp
-      }
-      i += 1
-    }
-    count - str.count
+    val cmp = compareRegionIgnoreCase(
+      0,
+      count,
+      str,
+      0,
+      str.count,
+      Math.min(count, str.count)
+    )
+    if (cmp != 0) cmp
+    else count - str.count
   }
 
   def concat(string: _String): _String = {
@@ -290,33 +290,88 @@ final class _String()
       false
   }
 
-  // Ported from Scala.js commit: 37df9c2ea dated: 2025-06-30
-  @inline
   def equalsIgnoreCase(anotherString: String): scala.Boolean = {
     val len = length()
-    if (anotherString == null || anotherString.length() != len) {
-      false
-    } else {
-      var i = 0
-      while (i != len) {
-        if (caseFold(this.charAt(i)) != caseFold(anotherString.charAt(i)))
-          return false
-        i += 1
-      }
-      true
-    }
+    anotherString != null && anotherString.length() == len &&
+      compareRegionIgnoreCase(0, len, anotherString, 0, len, len) == 0
   }
 
-  /** Performs case folding of a single character for use by `equalsIgnoreCase`
-   *  and `compareToIgnoreCase`.
+  /** Compares `len` chars of this string starting at `thisStart` with `that`
+   *  starting at `thatStart`, ignoring case differences by code point (JDK
+   *  16+). Surrogate pairs are formed only after the start of each region and
+   *  before `thisLimit` and `thatLimit` chars from it, respectively.
    *
-   *  This implementation respects the specification of those two methods,
-   *  although that behavior does not generally conform to Unicode Case Folding.
+   *  Returns the difference of the first pair of case folded code points that
+   *  differ, or 0 if the regions are equal ignoring case.
+   */
+  private def compareRegionIgnoreCase(
+      thisStart: Int,
+      thisLimit: Int,
+      that: _String,
+      thatStart: Int,
+      thatLimit: Int,
+      len: Int
+  ): Int = {
+    val v1 = this.value
+    val o1 = this.offset + thisStart
+    val v2 = that.value
+    val o2 = that.offset + thatStart
+    var i = 0
+    while (i < len) {
+      val c1 = v1(o1 + i)
+      val c2 = v2(o2 + i)
+      if (c1 != c2) {
+        if (!Character.isSurrogate(c1) && !Character.isSurrogate(c2)) {
+          val cmp = caseFold(c1) - caseFold(c2)
+          if (cmp != 0) return cmp
+        } else {
+          val cp1 = codePointInRegion(v1, o1, i, thisLimit)
+          val cp2 = codePointInRegion(v2, o2, i, thatLimit)
+          val cmp = caseFold(cp1) - caseFold(cp2)
+          if (cmp != 0) return cmp
+          // skip the low surrogate of a pair starting here in either string
+          if (Character.isHighSurrogate(c1) && cp1 > Character.MAX_VALUE ||
+              Character.isHighSurrogate(c2) && cp2 > Character.MAX_VALUE)
+            i += 1
+        }
+      }
+      i += 1
+    }
+    0
+  }
+
+  /** Code point containing the char at `i` of the region `[0, limit)` starting
+   *  at `offset` in `chars`.
+   */
+  private def codePointInRegion(
+      chars: Array[Char],
+      offset: Int,
+      i: Int,
+      limit: Int
+  ): Int = {
+    val c = chars(offset + i)
+    if (Character.isHighSurrogate(c) && i + 1 < limit) {
+      val next = chars(offset + i + 1)
+      if (Character.isLowSurrogate(next)) Character.toCodePoint(c, next)
+      else c
+    } else if (Character.isLowSurrogate(c) && i > 0) {
+      val prev = chars(offset + i - 1)
+      if (Character.isHighSurrogate(prev)) Character.toCodePoint(prev, c)
+      else c
+    } else c
+  }
+
+  /** Performs case folding of a single code point for use by
+   *  `equalsIgnoreCase`, `compareToIgnoreCase` and `regionMatches`.
+   *
+   *  This implementation respects the specification of those methods, although
+   *  that behavior does not generally conform to Unicode Case Folding. Folding
+   *  preserves whether a code point is supplementary.
    *
    *  Ported from Scala.js commit: 37df9c2ea dated: 2025-06-30
    */
-  @inline private def caseFold(c: Char): Char =
-    Character.toLowerCase(Character.toUpperCase(c))
+  @inline private def caseFold(cp: Int): Int =
+    Character.toLowerCase(Character.toUpperCase(cp))
 
   /** @since Java 12 */
   def formatted(args: Array[AnyRef]): String = {
@@ -332,7 +387,9 @@ final class _String()
 
   def getBytes(): Array[scala.Byte] = {
     val buffer =
-      Charset.defaultCharset().encode(CharBuffer.wrap(value, offset, count))
+      Charset
+        .defaultCharset()
+        .encode(CharBuffer.wrap(value, offset, count).asReadOnlyBuffer())
     val bytes = new Array[scala.Byte](buffer.limit())
     buffer.get(bytes)
     bytes
@@ -357,6 +414,14 @@ final class _String()
           val srcRaw = toRawPtr(value.at(offset + start))
           val dstRaw = toRawPtr(data.at(_index))
           var i = 0
+          // Long loads must be 8-byte aligned on 32-bit ARM
+          val unaligned = charsBeforeAlign8(srcRaw, len)
+          while (i < unaligned) {
+            val ch =
+              Intrinsics.loadChar(Intrinsics.elemRawPtr(srcRaw, i * 2))
+            Intrinsics.storeByte(Intrinsics.elemRawPtr(dstRaw, i), ch.toByte)
+            i += 1
+          }
           // Process 4 chars (8 bytes) at a time using Long loads.
           // Extract the low byte of each char and pack into a single Int.
           while (i + 4 <= len) {
@@ -393,14 +458,16 @@ final class _String()
         case e: UnsupportedCharsetException =>
           throw new java.io.UnsupportedEncodingException(encoding)
       }
-    val buffer = charset.encode(CharBuffer.wrap(value, offset, count))
+    val buffer =
+      charset.encode(CharBuffer.wrap(value, offset, count).asReadOnlyBuffer())
     val bytes = new Array[scala.Byte](buffer.limit())
     buffer.get(bytes)
     bytes
   }
 
   def getBytes(encoding: Charset): Array[scala.Byte] = {
-    val buffer = encoding.encode(CharBuffer.wrap(value, offset, count))
+    val buffer =
+      encoding.encode(CharBuffer.wrap(value, offset, count).asReadOnlyBuffer())
     val bytes = new Array[scala.Byte](buffer.limit())
     buffer.get(bytes)
     bytes
@@ -457,6 +524,10 @@ final class _String()
     fromIndex
   }
 
+  // Chars to process before `charsRaw` is 8-byte aligned
+  @inline private def charsBeforeAlign8(charsRaw: RawPtr, len: Int): Int =
+    (((8 - Intrinsics.castRawPtrToLong(charsRaw)) & 7L) >> 1).toInt.min(len)
+
   /* Preconditions:
    *   By convention, caller has validated arguments, but strangely.
    *   beginIndex is usually guaranteed to be within 'this' but there is no
@@ -474,6 +545,13 @@ final class _String()
           ch.toLong | (ch.toLong << 16) | (ch.toLong << 32) | (ch.toLong << 48)
         val srcRaw = toRawPtr(value.at(offset + start))
         var i = 0
+        // Long loads must be 8-byte aligned on 32-bit ARM
+        val unaligned = charsBeforeAlign8(srcRaw, len)
+        while (i < unaligned) {
+          if (Intrinsics.loadChar(Intrinsics.elemRawPtr(srcRaw, i * 2)) == ch)
+            return start + i
+          i += 1
+        }
         while (i + 4 <= len) {
           val long =
             Intrinsics.loadLong(Intrinsics.elemRawPtr(srcRaw, i * 2))
@@ -780,9 +858,7 @@ final class _String()
     } else if (len <= 0) {
       true
     } else if (ignoreCase) {
-      val left = this.substring(toffset, toffset + len)
-      val right = other.substring(ooffset, ooffset + len)
-      left.equalsIgnoreCase(right)
+      compareRegionIgnoreCase(toffset, len, other, ooffset, len, len) == 0
     } else {
       /* Avoid actually instantiating substrings.
        *
@@ -1488,7 +1564,7 @@ for (cp <- 0 to Character.MAX_CODE_POINT) {
     if (index < 1 || index > count) {
       throw new StringIndexOutOfBoundsException()
     } else {
-      Character.codePointBefore(value, index + offset)
+      Character.codePointBefore(value, index + offset, offset)
     }
 
   def codePointCount(beginIndex: Int, endIndex: Int): Int =

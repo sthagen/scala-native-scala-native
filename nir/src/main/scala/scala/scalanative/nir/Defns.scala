@@ -41,6 +41,17 @@ sealed abstract class Defn extends Positioned {
     case _ => false
   }
 
+  /** A function created by `unsafe.externRedirect`. Called using an extern
+   *  name, but defined in Scala: it is not an extern symbol, and never uses the
+   *  bare C name, as that would shadow the native function.
+   */
+  final def isExternRedirect = this match {
+    case Define(attrs, Global.Member(_, sig), _, _, _) =>
+      sig.isExtern && !attrs.isExtern &&
+        attrs.inlineHint == Attr.AlwaysInline
+    case _ => false
+  }
+
 }
 
 object Defn {
@@ -95,6 +106,10 @@ object Defn {
       case nir.Inst.Throw(_, unwind)    => unwind ne nir.Next.None
       case nir.Inst.Unreachable(unwind) => unwind ne nir.Next.None
       case _                            => false
+    }
+    private[scalanative] lazy val hasStackalloc = insts.exists {
+      case nir.Inst.Let(_, _: nir.Op.Stackalloc, _) => true
+      case _                                        => false
     }
   }
 

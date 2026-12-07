@@ -11,7 +11,7 @@ import scalanative.unsafe._
 @extern
 @define("__SCALANATIVE_POSIX_NETDB")
 object netdb {
-  /* This is the Linux layout. FreeBSD, macOS, and Windows have the same
+  /* This is the glibc layout. Android, FreeBSD, macOS, and Windows have the same
    * size but swap ai_addr and ai_canonname. FreeBSD & Windows document this.
    * macOS tells whoppers: it documents the Linux order in man pages and
    * implements the FreeBSD layout.
@@ -45,6 +45,7 @@ object netdb {
   /* To comply with POSIX, GAI needs scalaNative C help with null hints arg.
    * One can not have executable code in an 'extern' object.
    */
+  @blocking
   @name("scalanative_getaddrinfo")
   def getaddrinfo(
       name: CString,
@@ -53,6 +54,7 @@ object netdb {
       res: Ptr[Ptr[addrinfo]]
   ): CInt = extern
 
+  @blocking
   def getnameinfo(
       addr: Ptr[socket.sockaddr],
       addrlen: socket.socklen_t,
@@ -148,10 +150,11 @@ object netdbOps {
   import netdb._
 
   @resolvedAtLinktime
-  def useBsdAddrinfo = (LinktimeInfo.isMac ||
+  def useBsdAddrinfo = (LinktimeInfo.isApple ||
     LinktimeInfo.isFreeBSD ||
     LinktimeInfo.isNetBSD ||
-    LinktimeInfo.isWindows)
+    LinktimeInfo.isWindows ||
+    LinktimeInfo.isAndroid)
 
   implicit class addrinfoOps(private val ptr: Ptr[addrinfo]) extends AnyVal {
     def ai_flags: CInt = ptr._1

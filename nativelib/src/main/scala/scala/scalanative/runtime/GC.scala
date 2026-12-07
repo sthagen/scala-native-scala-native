@@ -11,17 +11,20 @@ import scalanative.unsafe._
  */
 @extern
 object GC {
+  // Sizes and lengths are size_t in C, as in the code Lower generates
   @name("scalanative_GC_alloc")
-  private[runtime] def alloc(cls: Class[_], size: Int): RawPtr = extern
+  private[runtime] def alloc(cls: Class[_], size: RawSize): RawPtr = extern
   @name("scalanative_GC_alloc_small")
-  private[runtime] def alloc_small(cls: Class[_], size: Int): RawPtr = extern
+  private[runtime] def alloc_small(cls: Class[_], size: RawSize): RawPtr =
+    extern
   @name("scalanative_GC_alloc_large")
-  private[runtime] def alloc_large(cls: Class[_], size: Int): RawPtr = extern
+  private[runtime] def alloc_large(cls: Class[_], size: RawSize): RawPtr =
+    extern
   @name("scalanative_GC_alloc_array")
   private[runtime] def alloc_array[T <: Array[_]](
       cls: Class[T],
-      length: Int,
-      stride: Int
+      length: RawSize,
+      stride: RawSize
   ): RawPtr = extern
 
   @name("scalanative_GC_collect")
@@ -42,6 +45,16 @@ object GC {
   def getMaxHeapSize(): CSize = extern
   @name("scalanative_GC_get_used_heapsize")
   def getUsedHeapSize(): CSize = extern
+  // The memory held by the heap for objects, allocated or not
+  @name("scalanative_GC_get_total_heapsize")
+  def getTotalHeapSize(): CSize = extern
+  // The part of the total heap size not taken by objects
+  @name("scalanative_GC_get_free_heapsize")
+  def getFreeHeapSize(): CSize = extern
+  // The size the heap does not grow beyond, at least the total heap size and
+  // the maximal CSize if unlimited
+  @name("scalanative_GC_get_heap_limit")
+  def getHeapLimit(): CSize = extern
 
   // The total (cumulative) number of GC runs
   @name("scalanative_GC_stats_collection_total")
@@ -118,13 +131,13 @@ object GC {
   @name("scalanative_GC_yield")
   private[runtime] def `yield`(): Unit = extern
 
-  /** Thread-local pointer to this mutator's trap page (distinct per pthread).
-   *  The GC mprotects each mutator's page during STW. Used only with trap-based
-   *  yieldpoints when multithreading is enabled (same condition as the
+  /** Pointer to the trap page polled by all mutators. The GC protects the page
+   *  to stop the world. Used only with trap-based yieldpoints when
+   *  multithreading is enabled (same condition as the
    *  `SCALANATIVE_GC_USE_YIELDPOINT_TRAPS` nativelib define).
    */
   @name("scalanative_GC_yieldpoint_trap")
-  private[runtime] var yieldPointTrap: /* thread local */ RawPtr = extern
+  private[runtime] var yieldPointTrap: RawPtr = extern
 
   /** Notify the Garbage Collector about the range of memory which should be
    *  scanned when marking the objects. The range should contain only memory NOT
@@ -158,14 +171,21 @@ object GC {
   @name("scalanative_GC_remove_roots")
   def removeRoots(addressLow: CVoidPtr, addressHigh: CVoidPtr): Unit = extern
 
+  /** Keeps `obj` reachable up to this call, see
+   *  java.lang.ref.Reference.reachabilityFence
+   */
+  @name("scalanative_reachability_fence")
+  private[scalanative] def reachabilityFence(obj: AnyRef): Unit = extern
+
+  /** Weak and phantom referents under Boehm, see java.lang.ref.Reference */
   @extern object Boehm {
-    @name("scalanative_GC_weak_ref_slot_create")
-    private[runtime] def weakRefSlotCreate(referent: RawPtr): RawPtr = extern
+    @name("scalanative_GC_weak_ref_init")
+    private[runtime] def weakRefInit(field: RawPtr): Unit = extern
 
-    @name("scalanative_GC_weak_ref_slot_get")
-    private[runtime] def weakRefSlotGet(slot: RawPtr): RawPtr = extern
+    @name("scalanative_GC_weak_ref_get")
+    private[runtime] def weakRefGet(field: RawPtr): RawPtr = extern
 
-    @name("scalanative_GC_weak_ref_slot_clear")
-    private[runtime] def weakRefSlotClear(slot: RawPtr): Unit = extern
+    @name("scalanative_GC_weak_ref_clear")
+    private[runtime] def weakRefClear(field: RawPtr): Unit = extern
   }
 }

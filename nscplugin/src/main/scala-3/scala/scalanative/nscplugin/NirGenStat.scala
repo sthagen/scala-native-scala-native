@@ -85,8 +85,17 @@ trait NirGenStat(using Context) {
         nir.Attr.Define(name)
     }
     val isAbstract = Option.when(sym.is(Abstract))(nir.Attr.Abstract)
-    nir.Attrs.fromSeq(annotationAttrs ++ isAbstract)
+    val isFinal = Option.when(isFinalClass(sym))(nir.Attr.Final)
+    nir.Attrs.fromSeq(annotationAttrs ++ isAbstract ++ isFinal)
   }
+
+  // Not isEffectivelyFinal: classes nested in a final class can be extended
+  private def isFinalClass(sym: Symbol): Boolean =
+    sym.isClass && !sym.is(Trait) &&
+      (sym.is(Final) || sym.is(ModuleClass) || sym.isAnonymousClass)
+
+  private def isFinalMethod(sym: Symbol): Boolean =
+    sym.isEffectivelyFinal || isFinalClass(sym.owner)
 
   private def genClassParent(sym: ClassSymbol): Option[nir.Global.Top] = {
     if sym.isExternType && sym.superClass != defn.ObjectClass then
@@ -189,6 +198,17 @@ trait NirGenStat(using Context) {
       if (isExtern && !mutable) {
         report.error("`extern` cannot be used in val definition")
       }
+      if f.hasAnnotation(defnNir.ByAddressClass) then
+        if !isExtern then
+          report.error(
+            "`@byAddress` can only be used on variables of extern objects",
+            f.srcPos
+          )
+        else if f.info.resultType.typeSymbol != defnNir.PtrClass then
+          report.error(
+            s"`@byAddress` can only be used on extern variables of a pointer type, such as Ptr[T] or CString, found ${f.info.resultType.show}",
+            f.srcPos
+          )
       // That what JVM backend does
       // https://github.com/lampepfl/dotty/blob/786ad3ff248cca39e2da80c3a15b27b38eec2ff6/compiler/src/dotty/tools/backend/jvm/BTypesFromSymbols.scala#L340-L347
       val isFinal = !f.is(Mutable)
@@ -275,6 +295,11 @@ trait NirGenStat(using Context) {
 
       val isExtern = sym.isExtern
       val isIntrinsic = dd.rhs.symbol == defnNir.IntrinsicMarker
+      if sym.hasAnnotation(defnNir.ByAddressClass) && !sym.is(Accessor) then
+        report.error(
+          "`@byAddress` can only be used on variables of extern objects",
+          sym.srcPos
+        )
 
       val attrs = genMethodAttrs(sym, isExtern, isIntrinsic)
       val name = genMethodName(sym)
@@ -335,6 +360,8 @@ trait NirGenStat(using Context) {
       attrs += nir.Attr.AlwaysInline
     if (isExtern)
       attrs += nir.Attr.Extern(sym.isBlocking || sym.owner.isBlocking)
+    if (isFinalMethod(sym))
+      attrs += nir.Attr.Final
 
     def requireLiteralStringAnnotation(annotation: Annotation): Option[String] =
       annotation.tree match {
@@ -372,7 +399,7 @@ trait NirGenStat(using Context) {
     nir.Attrs.fromSeq(attrs.result())
   }
 
-  protected val curExprBuffer = ScopedVar[ExprBuffer]()
+  protected val curExprBuffer = ScopedVar[ExprBuffer]("curExprBuffer")
   private def genMethodBody(
       dd: DefDef,
       bodyp: Tree,
@@ -637,6 +664,8 @@ trait NirGenStat(using Context) {
 
       case ApplyExtern() => externMethodDecl(curMethodSym.get)
 
+      case ExternRedirect(body) => genExternRedirect(name, dd, body)
+
       case _
           if curMethodSym.get.isOneOf(Accessor | Synthetic, butNot = Bridge) =>
         None
@@ -688,6 +717,96 @@ trait NirGenStat(using Context) {
         )
         None
     }
+  }
+
+  /** The body of `unsafe.externRedirect`, under the adaptations of erasure. */
+  private object ExternRedirect {
+    def unapply(tree: Tree)(using Context): Option[Tree] = tree match {
+      case Apply(fun, Seq(body))
+          if fun.symbol == defnNir.UnsafePackage_externRedirect =>
+        Some(stripAdaptations(body))
+      case _ =>
+        val stripped = stripAdaptations(tree)
+        if (stripped eq tree) None else unapply(stripped)
+    }
+
+    private def stripAdaptations(tree: Tree)(using Context): Tree = tree match {
+      case Apply(fun, Seq(arg)) if isBoxing(fun.symbol) =>
+        stripAdaptations(arg)
+      case TypeApply(Select(qual, _), _)
+          if tree.symbol == defn.Any_asInstanceOf =>
+        stripAdaptations(qual)
+      case Typed(expr, _) => stripAdaptations(expr)
+      // A result discarded to return Unit
+      case Block(Seq(expr), Literal(Constant(()))) => stripAdaptations(expr)
+      case _                                       => tree
+    }
+
+    private def isBoxing(sym: Symbol)(using Context): Boolean =
+      (sym.name == nme.box || sym.name == nme.unbox) &&
+        defn.ScalaValueClasses().contains(sym.owner.companionClass)
+  }
+
+  /** A normal function answering to an extern name, see
+   *  `Defn.isExternRedirect`. Parameters and result use the extern types,
+   *  converted like in a forwarder.
+   */
+  private def genExternRedirect(
+      name: nir.Global.Member,
+      dd: DefDef,
+      body: Tree
+  )(using nir.SourcePosition): Option[nir.Defn] = {
+    val externSig @ nir.Type.Function(paramtys, retty) =
+      genExternMethodSig(dd.symbol): @unchecked
+    given fresh: nir.Fresh = curFresh.get
+    val buf = ExprBuffer()
+    val params = paramtys.map(ty => nir.Val.Local(fresh(), ty))
+    buf.label(fresh(), params)
+    // Extern calls ignore their receiver, an extern trait has no single instance
+    val owner = curClassSym.get
+    val self =
+      if owner.is(ModuleClass) then buf.genModule(owner) else nir.Val.Null
+
+    scoped(
+      curExprBuffer := buf,
+      curMethodSig := externSig,
+      curMethodThis := Some(self),
+      curMethodIsExtern := false
+    ) {
+      dd.paramss.take(1).flatten.map(_.symbol).zip(params).foreach {
+        (sym, param) =>
+          val ty = genType(sym.info.resultType)
+          curMethodEnv.enter(sym, buf.fromExtern(ty, param))
+      }
+      curMethodInfo.mutableVars.foreach { sym =>
+        val ty = genType(sym.info)
+        val name = genLocalName(sym)
+        val slot =
+          buf.let(fresh.namedId(name), nir.Op.Var(ty), unwind(using fresh))
+        curMethodEnv.enter(sym, slot)
+      }
+      val value = buf.genExpr(body)
+      buf.ret(
+        if (retty == nir.Type.Unit) nir.Val.Unit else buf.toExtern(retty, value)
+      )
+    }
+
+    val env = curMethodEnv.get
+    Some(
+      nir.Defn.Define(
+        nir.Attrs.None
+          .withInlineHint(nir.Attr.AlwaysInline)
+          .withIsLinktimeResolved(env.isUsingLinktimeResolvedValue)
+          .withIsUsingIntrinsics(env.isUsingIntrinsics),
+        name,
+        externSig,
+        nir.ControlFlow.removeDeadBlocks(buf.toSeq),
+        nir.Defn.Define.DebugInfo(
+          localNames = curMethodLocalNames.get.toMap,
+          lexicalScopes = curScopes.get.toList
+        )
+      )
+    )
   }
 
   def validateExternCtor(rhs: Tree): Unit = {
@@ -813,12 +932,15 @@ trait NirGenStat(using Context) {
         name
     }.toSet
     val members = {
+      // Members come from a set of names: sort them for a deterministic
+      // output, as the JVM backend does
       moduleClass.info
         .membersBasedOnFlags(
           required = Method,
           excluded = ExcludedForwarder
         )
         .map(_.symbol)
+        .sortBy(sym => (sym.name.mangledString, sym.signature.toString))
     }
 
     def isExcluded(m: Symbol): Boolean = {

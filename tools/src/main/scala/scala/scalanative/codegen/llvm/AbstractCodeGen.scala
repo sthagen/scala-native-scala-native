@@ -8,10 +8,12 @@ import scala.collection.mutable
 import scala.language.implicitConversions
 import scala.util.control.NonFatal
 
-import scala.scalanative.build.Discover
+import scala.scalanative.build.{BuildTarget, Discover}
 import scala.scalanative.codegen.llvm.Metadata.conversions._
 import scala.scalanative.codegen.llvm.compat.os.OsCompat
-import scala.scalanative.codegen.{Lower, Metadata => CodeGenMetadata}
+import scala.scalanative.codegen.{
+  GlobalSections, Lower, Metadata => CodeGenMetadata
+}
 import scala.scalanative.io.VirtualDirectory
 import scala.scalanative.nir.ControlFlow.{Block, Graph => CFG}
 import scala.scalanative.nir.Defn.Define.DebugInfo
@@ -21,6 +23,13 @@ import scala.scalanative.{build, linker, nir}
 
 import MetadataCodeGen.DefnScopes
 
+private[codegen] object AbstractCodeGen {
+  private final case class ConstantKey(
+      value: nir.Val,
+      section: Option[GlobalSections.Section]
+  )
+}
+
 private[codegen] abstract class AbstractCodeGen(
     env: Map[nir.Global, nir.Defn],
     defns: Seq[nir.Defn]
@@ -29,12 +38,15 @@ private[codegen] abstract class AbstractCodeGen(
   import meta.{config, platform}
   import platform._
 
+  import AbstractCodeGen.ConstantKey
+
   val pointerType = if (useOpaquePointers) "ptr" else "i8*"
 
   private var currentBlockName: nir.Local = _
   private var currentBlockSplit: Int = _
 
   private val copies = mutable.Map.empty[nir.Local, nir.Val]
+  private var cleanupPads = CleanupLandingPads.empty
   private val deps = mutable.Set.empty[nir.Global.Member]
   deps.sizeHint(1024)
   private val generated = mutable.Set.empty[String]
@@ -75,6 +87,7 @@ private[codegen] abstract class AbstractCodeGen(
         implicit val sb: ShowBuilder = new FileShowBuilder(writer)
         genPrelude()
         genConsts()
+        genUsedGlobals()
         genDeps()
       }
 
@@ -93,7 +106,8 @@ private[codegen] abstract class AbstractCodeGen(
     val flags = List.newBuilder[Metadata.Node]
     if (!platform.targetsWindows) {
       flags += tuple(Min, "PIC Level", PIC_LEVEL)
-      flags += tuple(Max, "PIE Level", PIE_LEVEL)
+      if (meta.config.buildTarget == BuildTarget.Application)
+        flags += tuple(Max, "PIE Level", PIE_LEVEL)
     }
     if (generateDebugMetadata) {
       flags += tuple(Max, "Dwarf Version", DWARF_VERSION)
@@ -196,13 +210,26 @@ private[codegen] abstract class AbstractCodeGen(
   private def genConsts()(implicit sb: ShowBuilder): Unit = {
     import sb._
     constMap.toSeq.sortBy(_._2.show).foreach {
-      case (v, name) =>
+      case (ConstantKey(value, section), name) =>
         newline()
         str("@")
         genGlobal(name)
-        str(" = private unnamed_addr constant ")
-        genVal(v)
+        // A literal's characters are immutable, but its object header contains
+        // a mutable lock word. Do not allow LLVM to merge or duplicate it.
+        str(
+          if (section.isDefined) " = private global "
+          else " = private unnamed_addr constant "
+        )
+        genVal(value)
+        section.foreach(genStaticObjectSection)
     }
+  }
+
+  private def genStaticObjectSection(section: GlobalSections.Section)(implicit
+      sb: ShowBuilder
+  ): Unit = {
+    val name = section.llvmName(meta.buildConfig)
+    sb.str(s""", section "$name", align ${platform.sizeOfPtr}""")
   }
 
   private def genDefn(defn: nir.Defn)(implicit
@@ -221,12 +248,6 @@ private[codegen] abstract class AbstractCodeGen(
       unsupported(defn)
   }
 
-  // Currently we have a single usage for interaction with GC
-  private def isThreadLocal(name: nir.Global): Boolean =
-    (name == Lower.GCYieldPointTrapName) &&
-      platform.isMultithreadingEnabled &&
-      platform.useGCYieldPointTraps
-
   private[codegen] def genGlobalDefn(
       attrs: nir.Attrs,
       name: nir.Global,
@@ -238,18 +259,40 @@ private[codegen] abstract class AbstractCodeGen(
     str("@")
     genGlobal(name)
     str(" = ")
-    str(if (attrs.isExtern) "external " else "hidden ")
-    if (attrs.isExtern && isThreadLocal(name)) {
-      str("thread_local ")
-    }
+    val section =
+      if (attrs.isExtern) None else meta.globalSections.forGlobal(name)
+    str(
+      if (attrs.isExtern) "external "
+      else if (section.exists(_.anonymous)) "private "
+      else "hidden "
+    )
     str(if (isConst) "constant" else "global")
     str(" ")
     if (attrs.isExtern) {
       genType(ty)
     } else {
       genVal(rhs)
+      section.foreach { section =>
+        genStaticObjectSection(section)
+        if (section.used) usedGlobals += name
+      }
     }
   }
+
+  private val usedGlobals = mutable.UnrolledBuffer.empty[nir.Global]
+
+  private def genUsedGlobals()(implicit sb: ShowBuilder): Unit =
+    if (usedGlobals.nonEmpty) {
+      import sb._
+      newline()
+      str(
+        s"@llvm.used = appending global [${usedGlobals.size} x $pointerType] ["
+      )
+      rep(usedGlobals, sep = ", ")(name =>
+        genVal(nir.Val.Global(name, nir.Type.Ptr))
+      )
+      str("""], section "llvm.metadata"""")
+    }
 
   private[codegen] def genFunctionDefn(
       defn: nir.Defn,
@@ -301,6 +344,11 @@ private[codegen] abstract class AbstractCodeGen(
         genAttr(attrs.inlineHint)
       }
     }
+    // Compact unwind info, unlike DWARF, needs frame pointers. Apple's default.
+    // Not on x86_64: a stack overflow there faults on the frame pointer push.
+    // Not with multi-shot continuations, see Metadata.keepFramePointers.
+    if (meta.keepFramePointers && !isDecl)
+      str(" \"frame-pointer\"=\"non-leaf\"")
 
     defn match {
       case _: nir.Defn.Declare   => ()
@@ -312,6 +360,7 @@ private[codegen] abstract class AbstractCodeGen(
         }
         implicit val cfg: CFG = CFG(insts)
         implicit val _fresh: nir.Fresh = fresh
+        if (os.supportsCleanupLandingPads) cleanupPads = CleanupLandingPads(cfg)
         implicit val _debugInfo: DebugInfo = debugInfo
         str(" ")
         str(os.gxxPersonality)
@@ -331,6 +380,7 @@ private[codegen] abstract class AbstractCodeGen(
         else genBody()
 
         copies.clear()
+        cleanupPads = CleanupLandingPads.empty
       case _ => unreachable
     }
   }
@@ -430,43 +480,25 @@ private[codegen] abstract class AbstractCodeGen(
       params.foreach {
         case (nir.Val.Local(_, nir.Type.Unit), n) => () // skip
         case (nir.Val.Local(id, ty), n)           =>
+          def genIncoming(genValue: nir.Val => Unit): Unit =
+            rep(block.inEdges, sep = ", ") { edge =>
+              str("[")
+              genValue(CleanupLandingPads.labelArgs(edge.next)(n))
+              str(", %")
+              genPredecessor(edge)
+              str("]")
+            }
           newline()
           str("%")
           genLocal(id)
           str(" = phi ")
           genType(ty)
           str(" ")
-          rep(block.inEdges.toSeq, sep = ", ") { edge =>
-            def genRegularEdge(next: nir.Next.Label): Unit = {
-              val nir.Next.Label(_, vals) = next
-              genJustVal(vals(n))
-              str(", %")
-              genLocal(edge.from.id)
-              str(".")
-              str(edge.from.splitCount)
-            }
-            def genUnwindEdge(unwind: nir.Next.Unwind): Unit = {
-              val nir.Next
-                .Unwind(nir.Val.Local(exc, _), nir.Next.Label(_, vals)) =
-                unwind: @unchecked
-              genJustVal(vals(n))
-              str(", %")
-              genLocal(exc)
-              str(".landingpad.succ")
-            }
-
-            str("[")
-            edge.next match {
-              case n: nir.Next.Label =>
-                genRegularEdge(n)
-              case nir.Next.Case(_, n: nir.Next.Label) =>
-                genRegularEdge(n)
-              case n: nir.Next.Unwind =>
-                genUnwindEdge(n)
-              case _ =>
-                unreachable
-            }
-            str("]")
+          genIncoming(genJustVal)
+          if (cleanupPads.contains(id)) {
+            newline()
+            str(s"${unwindHeaderName(id)} = phi $pointerType ")
+            genIncoming(v => str(unwindHeaderOf(v).getOrElse("null")))
           }
       }
     }
@@ -489,6 +521,35 @@ private[codegen] abstract class AbstractCodeGen(
     }
   }
 
+  /** The block an edge comes from, as named in phis. */
+  private def genPredecessor(
+      edge: nir.ControlFlow.Edge
+  )(implicit sb: ShowBuilder): Unit = {
+    import sb._
+    edge.next match {
+      case nir.Next.Unwind(nir.Val.Local(exc, _), _) =>
+        genLocal(exc)
+        str(".landingpad.succ")
+      case _: nir.Next.Label | nir.Next.Case(_, _: nir.Next.Label) =>
+        genLocal(edge.from.id)
+        str(".")
+        str(edge.from.splitCount)
+      case _ => unreachable
+    }
+  }
+
+  /** The unwind header carried with a value, see [[CleanupLandingPads]]. */
+  private[codegen] def unwindHeaderName(local: nir.Local): String =
+    s"%_${local.id}.ehobj"
+
+  private def unwindHeaderOf(v: nir.Val): Option[String] = v match {
+    case nir.Val.Local(id, _) if copies.contains(id) =>
+      unwindHeaderOf(copies(id))
+    case nir.Val.Local(id, _) if cleanupPads.contains(id) =>
+      Some(unwindHeaderName(id))
+    case _ => None
+  }
+
   private[codegen] def genBlockLandingPads(block: Block)(implicit
       cfg: CFG,
       fresh: nir.Fresh,
@@ -500,7 +561,9 @@ private[codegen] abstract class AbstractCodeGen(
     block.insts.foreach {
       case inst @ nir.Inst.Let(_, _, unwind: nir.Next.Unwind) =>
         import inst.{pos, scopeId}
-        os.genLandingPad(unwind)
+        val nir.Next.Unwind(nir.Val.Local(exc, _), _) = unwind: @unchecked
+        if (cleanupPads.contains(exc)) os.genCleanupLandingPad(unwind)
+        else os.genLandingPad(unwind)
       case _ => ()
     }
   }
@@ -540,16 +603,19 @@ private[codegen] abstract class AbstractCodeGen(
     }
   }
 
-  private val constMap = mutable.Map.empty[nir.Val, nir.Global.Member]
+  private val constMap = mutable.Map.empty[ConstantKey, nir.Global.Member]
   private val constTy = mutable.Map.empty[nir.Global.Member, nir.Type]
-  private[codegen] def constFor(v: nir.Val): nir.Global.Member =
+  private def constFor(
+      value: nir.Val,
+      section: Option[GlobalSections.Section]
+  ): nir.Global.Member =
     constMap.getOrElseUpdate(
-      v, {
+      ConstantKey(value, section), {
         val idx = constMap.size
         val name =
           nir.Global
             .Member(nir.Global.Top("__const"), nir.Sig.Generated(idx.toString))
-        constTy(name) = v.ty
+        constTy(name) = value.ty
         name
       }
     )
@@ -561,7 +627,8 @@ private[codegen] abstract class AbstractCodeGen(
     case nir.Val.ArrayValue(elemty, vals) =>
       nir.Val.ArrayValue(elemty, vals.map(deconstify))
     case nir.Val.Const(value) =>
-      nir.Val.Global(constFor(deconstify(value)), nir.Type.Ptr)
+      val section = meta.globalSections.forConstant(value)
+      nir.Val.Global(constFor(deconstify(value), section), nir.Type.Ptr)
     case _ =>
       v
   }
@@ -669,12 +736,15 @@ private[codegen] abstract class AbstractCodeGen(
   private[codegen] def mangled(g: nir.Global): String = g match {
     case nir.Global.None =>
       unsupported(g)
-    case nir.Global.Member(_, sig) if sig.isExtern =>
+    case nir.Global.Member(_, sig) if sig.isExtern && !isExternRedirect(g) =>
       val nir.Sig.Extern(id) = sig.unmangled: @unchecked
       id
     case _ =>
       "_S" + g.mangle
   }
+
+  private def isExternRedirect(g: nir.Global): Boolean =
+    env.get(g).exists(_.isExternRedirect)
 
   private[codegen] def genGlobal(
       g: nir.Global
@@ -805,9 +875,27 @@ private[codegen] abstract class AbstractCodeGen(
         str(" = ")
       }
 
+    // A throw of an exception received by a cleanup landing pad
+    val rethrowHeader =
+      if (cleanupPads.isEmpty || (unwind ne nir.Next.None)) None
+      else
+        op match {
+          case call @ nir.Op.Call(_, _, Seq(exc))
+              if CleanupLandingPads.isThrow(call) =>
+            unwindHeaderOf(exc)
+          case _ => None
+        }
+
     op match {
       case _: nir.Op.Copy =>
         ()
+
+      case nir.Op.Call(_, _, Seq(exc)) if rethrowHeader.isDefined =>
+        newline()
+        str(s"call void ${os.cleanupRethrow}($pointerType ")
+        genJustVal(exc)
+        str(s", $pointerType ${rethrowHeader.get})")
+        dbg(",", toDILocation(inst.pos, inst.scopeId))
 
       case call: nir.Op.Call =>
         /* When a call points to an extern method with same mangled Sig as some already defined call
@@ -820,7 +908,7 @@ private[codegen] abstract class AbstractCodeGen(
          */
         val callDef = call.ptr match {
           case nir.Val.Global(m @ nir.Global.Member(_, sig), valty)
-              if sig.isExtern =>
+              if sig.isExtern && !isExternRedirect(m) =>
             val glob = externSigMembers.getOrElseUpdate(sig, m)
             if (glob == m) call
             else call.copy(ptr = nir.Val.Global(glob, valty))
@@ -860,9 +948,12 @@ private[codegen] abstract class AbstractCodeGen(
           str(" ")
           memoryOrder.foreach(genMemoryOrder)
           str(", align ")
-          str(MemoryLayout.alignmentOf(ty))
+          str(MemoryLayout.accessAlignmentOf(ty))
         } else {
           ty match {
+            case nir.Type.Long | nir.Type.Double =>
+              str(", align ")
+              str(MemoryLayout.accessAlignmentOf(ty))
             case refty: nir.Type.RefKind =>
               val (nonnull, deref, size) = toDereferenceable(refty)
               if (nonnull) {
@@ -913,7 +1004,7 @@ private[codegen] abstract class AbstractCodeGen(
           genMemoryOrder(_)
         }
         str(", align ")
-        str(MemoryLayout.alignmentOf(ty))
+        str(MemoryLayout.accessAlignmentOf(ty))
 
       case nir.Op.Elem(ty, ptr, indexes) =>
         val pointee = fresh()
@@ -1040,31 +1131,30 @@ private[codegen] abstract class AbstractCodeGen(
       case Lower.GCYield if useGCYieldPointTraps =>
         // We can't express volatile load in NIR, inline only expected usage.
         //
-        // Both loads must be volatile. The first reads the per-thread trap
-        // cell pointer from the thread-local @scalanative_GC_yieldpoint_trap
-        // slot; without volatile, LLVM is free to CSE/hoist this load (and
-        // the underlying `mrs tpidr_el0` address calculation on AArch64) to
-        // a single read at function entry, spilling the result to the stack.
-        // Continuation suspend/resume can then move execution to a different
-        // OS thread mid-function; subsequent safepoint polls would reuse the
-        // spilled (stale) trap-cell pointer of the original carrier. When
-        // GC arms safepoints all carriers' trap pages get mprotected, so the
-        // stale dereference faults on a foreign mutator's page and the
-        // SafepointTrapHandler cannot match it against the current carrier.
-        // Marking the load volatile forbids LLVM from removing/merging it
-        // and forces a fresh TLS-slot read at every yield point.
+        // @scalanative_GC_yieldpoint_trap points to the one trap page shared
+        // by all mutators and never changes after GC init, so loading the
+        // pointer may be hoisted. The poll through it must stay: it is a
+        // volatile load or an inline asm load.
         val trap = fresh()
         val nir.Sig.Extern(safepointTrapField) =
           Lower.GCYieldPointTrapName.sig.unmangled: @unchecked
         touch(Lower.GCYieldPointTrapName)
+        // The aarch64 safepoint trampoline resumes through x16
+        val pollClobbersX16 = meta.buildConfig.targetsAarch64 &&
+          (meta.buildConfig.targetsLinux || meta.buildConfig.targetsApple)
+        val trapPtrType = if (useOpaquePointers) "ptr" else "i8**"
         str {
-          if (useOpaquePointers)
+          if (pollClobbersX16)
             s"""|
-                |  %_${trap.id} = load volatile ptr, ptr @${safepointTrapField}
+                |  %_${trap.id} = load $pointerType, $trapPtrType @${safepointTrapField}
+                |  call void asm sideeffect "ldr xzr, [$$0]", "r,~{x16}"($pointerType %_${trap.id})""".stripMargin
+          else if (useOpaquePointers)
+            s"""|
+                |  %_${trap.id} = load ptr, ptr @${safepointTrapField}
                 |  %_${fresh().id} = load volatile ptr, ptr %_${trap.id}""".stripMargin
           else
             s"""|
-                |  %_${trap.id} = load volatile i8**, i8*** bitcast(i8** @$safepointTrapField to i8***)
+                |  %_${trap.id} = load i8**, i8*** bitcast(i8** @$safepointTrapField to i8***)
                 |  %_${fresh().id} = load volatile i8*, i8** %_${trap.id}""".stripMargin
         }
 

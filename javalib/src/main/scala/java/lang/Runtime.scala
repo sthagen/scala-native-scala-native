@@ -1,15 +1,16 @@
 package java.lang
 
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.{Comparator, Set => juSet}
 
 import scala.scalanative.libc.{signal, stdlib}
 import scala.scalanative.meta.LinktimeInfo
 import scala.scalanative.posix.unistd._
+import scala.scalanative.runtime.GC
 import scala.scalanative.runtime.javalib.Proxy
 import scala.scalanative.unsafe._
-import scala.scalanative.windows.SysInfoApi._
-import scala.scalanative.windows.SysInfoApiOps._
+import scala.scalanative.unsigned._
 
 class Runtime private () {
   import Runtime._
@@ -20,14 +21,37 @@ class Runtime private () {
     stdlib.atexit(() => Runtime.getRuntime().runHooks())
   }
 
-  // https://docs.oracle.com/en/java/javase/21/docs/specs/man/java.html
-  // Currently, we use C lib signals so SIGHUP is not covered for POSIX platforms.
-  lazy val setupSignalHandler = {
-    // Executing handler during GC might lead to deadlock
-    // Make sure include any additional signals in `Synchronizer_init` and `sigset_t signalsBlockedDuringGC` in both Immix/Commix GC
-    // Warning: We cannot safetly adapt Boehm GC - it can deadlock for the same reasons as above
-    signal.signal(signal.SIGINT, handleSignal(_))
-    signal.signal(signal.SIGTERM, handleSignal(_))
+  // New signals must also be blocked during GC, see `signalsBlockedDuringGC`
+  private def setupSignalHandlers(): Unit = {
+    installSignalHandler(signal.SIGINT)
+    installSignalHandler(signal.SIGTERM)
+  }
+
+  // Only replaces SIG_DFL, keeps handlers and SIG_IGN set by the application
+  private def installSignalHandler(sig: CInt): Unit = {
+    val handler: CFuncPtr1[CInt, Unit] = handleSignal(_)
+    // SIG_DFL is a null pointer, boxed by the extern call as a null CFuncPtr
+    def address(fn: CFuncPtr): CVoidPtr =
+      if (fn == null) null else CFuncPtr.toPtr(fn)
+    def isDefault(fn: CFuncPtr1[CInt, Unit]): scala.Boolean =
+      address(fn) == address(signal.SIG_DFL)
+    if (LinktimeInfo.isWindows) {
+      val previous = signal.signal(sig, handler)
+      if (!isDefault(previous) &&
+          address(previous) != address(signal.SIG_ERR))
+        signal.signal(sig, previous)
+    } else {
+      import scala.scalanative.posix.{signal => psignal}
+      import scala.scalanative.posix.signalOps.sigaction_ops
+      val current = stackalloc[psignal.sigaction]()
+      if (psignal.sigaction(sig, null, current) == 0 &&
+          isDefault(current.sa_handler)) {
+        val action = stackalloc[psignal.sigaction]()
+        action.sa_handler = handler
+        action.sa_flags = psignal.SA_RESTART
+        psignal.sigaction(sig, action, null)
+      }
+    }
   }
 
   private def ensureCanModify(hook: Thread): Unit = if (shutdownStarted) {
@@ -40,7 +64,7 @@ class Runtime private () {
     ensureCanModify(thread)
     hooks.add(thread)
     setupAtExitHandler
-    setupSignalHandler
+    setupSignalHandlers()
   }
 
   def removeShutdownHook(thread: Thread): scala.Boolean = hooks.synchronized {
@@ -122,9 +146,50 @@ class Runtime private () {
   import Runtime.ProcessBuilderOps
   def availableProcessors(): Int = {
     val available = if (LinktimeInfo.isWindows) {
-      val sysInfo = stackalloc[SystemInfo]()
-      GetSystemInfo(sysInfo)
-      sysInfo.numberOfProcessors.toInt
+      import scala.scalanative.windows.JobApi._
+      import scala.scalanative.windows.JobApiExt._
+      import scala.scalanative.windows.JobApiOps._
+      import scala.scalanative.windows.ProcessThreadsApi.GetCurrentProcess
+      import scala.scalanative.windows.WinBaseApi._
+      import scala.scalanative.windows.WinBaseApiExt.ALL_PROCESSOR_GROUPS
+
+      val total = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS).toInt
+      val process = GetCurrentProcess()
+      val groupCount = stackalloc[UShort]()
+      !groupCount = 1.toUShort
+      val group = stackalloc[UShort]()
+      val processMask = stackalloc[CSize]()
+      val systemMask = stackalloc[CSize]()
+      // The affinity mask covers only one group, fails if there are several
+      val byAffinity =
+        if (GetProcessGroupAffinity(process, groupCount, group) &&
+            GetProcessAffinityMask(process, processMask, systemMask) &&
+            (!processMask).toLong != 0L)
+          java.lang.Long.bitCount((!processMask).toLong)
+        else total
+
+      // A hard cap is a share of the cycles of all processors, in 1/100 percent
+      val rateInfo = stackalloc[JobObjectCpuRateControlInformation]()
+      val queried = QueryInformationJobObject(
+        null,
+        JobObjectCpuRateControlInformation,
+        rateInfo,
+        sizeOf[JobObjectCpuRateControlInformation].toUInt,
+        null
+      )
+      def isSet(flag: UInt) = (rateInfo.controlFlags & flag) != 0.toUInt
+      val rate =
+        if (!queried || !isSet(JOB_OBJECT_CPU_RATE_CONTROL_ENABLE)) 0
+        else if (isSet(JOB_OBJECT_CPU_RATE_CONTROL_MIN_MAX_RATE))
+          rateInfo.maxRate.toInt
+        else if (isSet(JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP))
+          rateInfo.cpuRate.toInt
+        else 0
+      val byJobRate =
+        if (rate <= 0 || rate >= 10000) total
+        else ((total.toLong * rate + 9999) / 10000).toInt
+
+      Math.min(byAffinity, byJobRate)
     } else {
       val nLogicalCPUs =
         if (LinktimeInfo.isLinux)
@@ -137,6 +202,20 @@ class Runtime private () {
 
     // By contract returned value cannot be lower then 1
     available max 1
+  }
+
+  /** The memory held by the heap, never more than `maxMemory()`. */
+  def totalMemory(): scala.Long = GC.getTotalHeapSize().toLong
+
+  /** The part of `totalMemory()` not taken by objects. */
+  def freeMemory(): scala.Long = GC.getFreeHeapSize().toLong
+
+  /** The size the heap does not grow beyond, `Long.MAX_VALUE` if unlimited. */
+  def maxMemory(): scala.Long = {
+    val limit = GC.getHeapLimit()
+    val max = limit.toLong
+    // SIZE_MAX is a positive Long on 32-bit, limits from 2^63 negative on 64-bit
+    if (limit == ~0.toUSize || max < 0L) scala.Long.MaxValue else max
   }
 
   def exit(status: Int): Unit = stdlib.exit(status)
@@ -165,10 +244,29 @@ private object ShutdownHookUncaughtExceptionHandler
 object Runtime extends Runtime() {
   def getRuntime(): Runtime = this
 
+  private val signalShutdownStarted = new AtomicBoolean(false)
+
   private def handleSignal(sig: CInt): Unit = {
     Proxy.disableGracefullShutdown()
-    Runtime.getRuntime().runHooks()
-    exit(128 + sig)
+    def runHooksAndExit(): Unit =
+      try Runtime.getRuntime().runHooks()
+      finally exit(128 + sig)
+
+    // On Windows the handler runs on its own thread, it never interrupts a park
+    if (!LinktimeInfo.isMultithreadingEnabled || LinktimeInfo.isWindows)
+      runHooksAndExit()
+    // Hooks are already run by exit, possibly by the interrupted thread
+    else if (!getRuntime().shutdownStarted || signalShutdownStarted.get()) {
+      // The handler might have interrupted a thread in the middle of a park or
+      // a monitor wait, joining the hooks on it would corrupt these operations
+      if (signalShutdownStarted.compareAndSet(false, true)) {
+        val shutdownThread = new Thread(() => runHooksAndExit())
+        shutdownThread.setDaemon(true)
+        shutdownThread.startInternal()
+      }
+      // Returning could let the main thread finish with its own exit status
+      while (true) pause()
+    }
   }
 
   private implicit class ProcessBuilderOps(val pb: ProcessBuilder)

@@ -23,6 +23,21 @@
 
 __attribute((noreturn)) extern void scalanative_throwStackOverflowError();
 
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+// sigaltstack is prohibited on tvOS and watchOS: handlers run on the thread
+// stack, so stack overflow is fatal there.
+#if TARGET_OS_TV || TARGET_OS_WATCH
+#define SCALANATIVE_NO_SIGALTSTACK 1
+#endif
+#endif
+
+_Atomic int32_t scalanative_StackOverflowGuards_pendingCount = 0;
+
+static inline void setPendingStackOverflow(bool pending) {
+    scalanative_StackOverflowGuards_setPending(&currentThreadInfo, pending);
+}
+
 size_t scalanative_StackOverflowGuards_size() {
     return stackGuardPages() * resolvePageSize();
 }
@@ -31,12 +46,16 @@ size_t scalanative_StackOverflowGuards_size() {
 static LONG WINAPI stackOverflowHandler(PEXCEPTION_POINTERS ex) {
     switch (ex->ExceptionRecord->ExceptionCode) {
     case EXCEPTION_STACK_OVERFLOW:
-        scalanative_throwStackOverflowError();
+        /* Do not throw from VEH: C++ unwind from this context skips
+         * synchronized/finally cleanup (nested PrintStream monitors). The OS
+         * has already committed the guarantee pages, so CONTINUE_EXECUTION
+         * lets the faulting access succeed; StackOverflowGuards_check throws
+         * on the next polled method entry with a normal call stack. */
+        setPendingStackOverflow(true);
         return EXCEPTION_CONTINUE_EXECUTION;
     default:
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    return EXCEPTION_CONTINUE_SEARCH;
 }
 void scalanative_StackOverflowGuards_setup(bool isMainThread) {
     static bool isHandlerConfigured = false;
@@ -48,12 +67,13 @@ void scalanative_StackOverflowGuards_setup(bool isMainThread) {
     currentThreadInfo.stackGuardPage =
         (void *)((uintptr_t)currentThreadInfo.stackTop +
                  stackOverflowStackSize);
+    setPendingStackOverflow(false);
 
     if (!SetThreadStackGuarantee(&stackOverflowStackSize)) {
         fprintf(stderr,
                 "%s Failed to set thread stack guarantee, "
                 "stack overflow detection might not work correctly\n",
-                snFatalErrorPrefix);
+                SN_FATAL_ERROR_PREFIX);
     }
 }
 
@@ -61,6 +81,7 @@ void scalanative_StackOverflowGuards_reset() {
     int dummy;
     void *curStackTop = &dummy;
     ThreadInfo info = currentThreadInfo;
+    setPendingStackOverflow(false);
     if (inStackPageBound(info.stackGuardPage, curStackTop))
         return; // still unwinding
     _resetstkoflw();
@@ -78,28 +99,47 @@ static struct sigaction *resolvePreviousSignalHandler(int sig) {
         fprintf(stderr,
                 "%s StackOverflowHandler does not define handler "
                 "for %d signal\n",
-                snErrorPrefix, sig);
+                SN_ERROR_PREFIX, sig);
         _exit(sig);
     }
 }
 
+// [stackGuardLow, stackGuardPage] when set, the guard page alone otherwise.
+static void *stackGuardStart() {
+    void *low = currentThreadInfo.stackGuardLow;
+    return low != NULL ? low : currentThreadInfo.stackGuardPage;
+}
+static size_t stackGuardLength() {
+    return (size_t)((char *)currentThreadInfo.stackGuardPage -
+                    (char *)stackGuardStart()) +
+           resolvePageSize();
+}
+static bool inStackGuard(ThreadInfo *info, void *addr) {
+    return inStackPageBound(info->stackGuardPage, addr) ||
+           (info->stackGuardLow != NULL &&
+            isInRange(addr, info->stackGuardLow, info->stackGuardPage));
+}
+
 static void protectStackGuardPage() {
-    if (mprotect(currentThreadInfo.stackGuardPage, resolvePageSize(),
-                 PROT_NONE) == -1) {
+    if (mprotect(stackGuardStart(), stackGuardLength(), PROT_NONE) == -1) {
         perror(SN_FATAL_ERROR_MSG("StackOverflowHandler guard "
                                   "protection failed"));
         // _exit rather than exit: reachable from the signal handler.
         _exit(EXIT_FAILURE);
     }
+    scalanative_StackOverflowGuards_setGuardOpen(&currentThreadInfo, false);
 }
 static void unprotectStackGuardPage() {
-    if (mprotect(currentThreadInfo.stackGuardPage, resolvePageSize(),
+    if (currentThreadInfo.stackGuardPage == NULL)
+        return;
+    if (mprotect(stackGuardStart(), stackGuardLength(),
                  PROT_READ | PROT_WRITE) == -1) {
         perror(SN_FATAL_ERROR_MSG("StackOverflowHandler guard "
                                   "unprotection failed"));
         // _exit rather than exit: reachable from the signal handler.
         _exit(EXIT_FAILURE);
     }
+    scalanative_StackOverflowGuards_setGuardOpen(&currentThreadInfo, true);
 }
 
 static bool tryGrowStack() {
@@ -138,7 +178,7 @@ static void setupStackOverflowGuards() {
             return setupStackOverflowGuards();
         } else {
             fprintf(stderr, "%s Cannot setup StackOverflowGuards handler\n",
-                    snErrorPrefix);
+                    SN_ERROR_PREFIX);
             // _exit rather than exit: reachable from the signal handler.
             _exit(EXIT_FAILURE);
         }
@@ -150,6 +190,8 @@ static void setupStackOverflowGuards() {
 }
 
 static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
+    if (isSelfSentSignal(info))
+        return;
     ThreadInfo threadInfo = currentThreadInfo;
     bool threadInfoInitialized = threadInfo.stackSize != 0 &&
                                  threadInfo.stackBottom && threadInfo.stackTop;
@@ -162,11 +204,13 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
         void *faultAddr = info->si_addr;
         /* Fault outside this thread's stack (e.g. in delimcc heap fragment or
          * allocator) must not be treated as stack overflow. Otherwise we
-         * mis-report "Unrecoverable StackOverflow" and exit. */
+         * mis-report "Unrecoverable StackOverflow" and exit.
+         * Keep a pending overflow: GC safepoint traps also land here. If one
+         * clears it before the next check, the guard stays unprotected and
+         * the thread runs past it. */
         if (threadInfo.stackBottom != NULL && threadInfo.stackTop != NULL &&
             !isInRange(faultAddr, threadInfo.stackBottom,
                        threadInfo.stackTop)) {
-            currentThreadInfo.pendingStackOverflowException = false;
             goto dispatchDefaultSignal;
         }
         /* We cannot throw exception directly from signal handler - libunwind
@@ -196,7 +240,7 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
          * are recursive, only these would check if throwing StackOverflowError
          * is needed when entering the function.
          */
-        if (inStackPageBound(threadInfo.stackGuardPage, faultAddr)) {
+        if (inStackGuard(&threadInfo, faultAddr)) {
             unprotectStackGuardPage();
             if (threadInfo.stackSize < threadInfo.maxStackSize) {
                 if (tryGrowStack()) {
@@ -205,7 +249,7 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
                 }
             }
             // Let the exception be thrown after polling
-            currentThreadInfo.pendingStackOverflowException = true;
+            setPendingStackOverflow(true);
             return;
         } else if (isInRange(faultAddr, threadInfo.stackGuardPage,
                              (void *)(char *)threadInfo.stackTop -
@@ -216,7 +260,7 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
             fprintf(stderr,
                     "%s Unrecoverable StackOverflow error in %s "
                     "thread, stack size = %zuKB\n",
-                    snErrorPrefix, threadInfo.isMainThread ? "main" : "user",
+                    SN_ERROR_PREFIX, threadInfo.isMainThread ? "main" : "user",
                     threadInfo.stackSize / 1024);
             StackTrace_PrintStackTrace();
             _exit(sig);
@@ -224,7 +268,7 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
             fprintf(stderr,
                     "%s Unrecoverable NullPointerException in %s "
                     "thread\n",
-                    snErrorPrefix, threadInfo.isMainThread ? "main" : "user");
+                    SN_ERROR_PREFIX, threadInfo.isMainThread ? "main" : "user");
             StackTrace_PrintStackTrace();
             _exit(sig);
         }
@@ -247,8 +291,8 @@ static void stackOverflowHandler(int sig, siginfo_t *info, void *context) {
                 }
             }
         }
-        fprintf(stderr, "%s Unhandled signal %d, si_addr=%p\n", snErrorPrefix,
-                sig, faultAddr);
+        fprintf(stderr, "%s Unhandled signal %d, si_addr=%p\n", SN_ERROR_PREFIX,
+                sig, info->si_addr);
         StackTrace_PrintStackTrace();
         // _exit rather than exit: exit() is not async-signal-safe, and would
         // run shutdown hooks on a spawned thread that can deadlock on a GC lock
@@ -274,6 +318,10 @@ static size_t sigHandlerStackSize() {
     return size;
 }
 static void setupSignalHandlerAltstack() {
+#ifdef SCALANATIVE_NO_SIGALTSTACK
+    currentThreadInfo.signalHandlerStack = NULL;
+    currentThreadInfo.signalHandlerStackSize = 0;
+#else
     stack_t handlerStack = {};
     handlerStack.ss_size =
         (size_t)alignToNextPage((void *)sigHandlerStackSize());
@@ -290,11 +338,15 @@ static void setupSignalHandlerAltstack() {
     }
     currentThreadInfo.signalHandlerStack = handlerStack.ss_sp;
     currentThreadInfo.signalHandlerStackSize = handlerStack.ss_size;
+#endif
 }
 static void setupSignalHandler(int signal) {
     struct sigaction sa = {};
     sa.sa_sigaction = stackOverflowHandler;
-    sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+#ifndef SCALANATIVE_NO_SIGALTSTACK
+    sa.sa_flags |= SA_ONSTACK;
+#endif
     sigemptyset(&sa.sa_mask);
     if (sigaddset(&sa.sa_mask, signal) == -1) {
         perror(SN_ERROR_MSG("StackOverflowHandler failed to set signal mask"));
@@ -329,8 +381,8 @@ void scalanative_StackOverflowGuards_reset() {
     int dummy;
     void *curStackTop = &dummy;
     ThreadInfo info = currentThreadInfo;
-    currentThreadInfo.pendingStackOverflowException = false;
-    if (inStackPageBound(info.stackGuardPage, curStackTop))
+    setPendingStackOverflow(false);
+    if (inStackGuard(&info, curStackTop))
         return; // still unwinding
     protectStackGuardPage();
 }
@@ -338,24 +390,52 @@ void scalanative_StackOverflowGuards_reset() {
 #endif // Unix
 
 void scalanative_StackOverflowGuards_check() {
-#ifdef _WIN32
-// unused
-#else
     if (currentThreadInfo.pendingStackOverflowException) {
-        currentThreadInfo.pendingStackOverflowException = false;
+        setPendingStackOverflow(false);
         scalanative_throwStackOverflowError();
+    }
+#ifndef _WIN32
+    // `reset` leaves the guard open when the error is caught by a frame that
+    // is still inside it. Close it once this stack is back above the guard;
+    // code running elsewhere, as a multi-shot continuation resumed from a
+    // heap fragment does, may still have frames of this stack inside it.
+    else if (currentThreadInfo.stackGuardOpen &&
+             currentThreadInfo.stackGuardPage != NULL) {
+        int dummy;
+        void *guardEnd =
+            (char *)currentThreadInfo.stackGuardPage + resolvePageSize();
+        if (isInRange(&dummy, guardEnd, currentThreadInfo.stackBottom))
+            protectStackGuardPage();
     }
 #endif
 }
 
 void scalanative_StackOverflowGuards_close() {
+    // A thread exiting with a pending overflow or an open guard must not leave
+    // the count raised.
+    setPendingStackOverflow(false);
 #ifdef _WIN32
 // noop
 #else
     unprotectStackGuardPage();
+    // No guard left to protect again.
+    scalanative_StackOverflowGuards_setGuardOpen(&currentThreadInfo, false);
+    currentThreadInfo.stackGuardPage = NULL;
+    currentThreadInfo.stackGuardLow = NULL;
+#ifndef SCALANATIVE_NO_SIGALTSTACK
     if (currentThreadInfo.signalHandlerStack) {
+        // Unregister before freeing: a late signal (e.g. GC safepoint trap)
+        // would otherwise run on released memory.
+        stack_t disabled = {};
+        disabled.ss_flags = SS_DISABLE;
+        if (sigaltstack(&disabled, NULL) == -1) {
+            // Still registered, leaking it is the only safe option.
+            currentThreadInfo.signalHandlerStack = NULL;
+            return;
+        }
         free(currentThreadInfo.signalHandlerStack);
         currentThreadInfo.signalHandlerStack = NULL;
     }
+#endif
 #endif
 }

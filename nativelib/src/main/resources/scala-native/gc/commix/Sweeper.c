@@ -20,7 +20,7 @@
 //
 // Sweeper calls sweepSimpleBlock and sweepSuperblock they update the
 // corresponding internal structures that relate to partially free blocks
-//(recycledBlocks in Allocator and freeLists in LargeAllocator).
+//(recycledBlocks in BlockAllocator and freeLists in LargeAllocator).
 // If there is a superblock that crosses the batch boundary,
 // it is handled in the batch where it starts.
 // Sweeper finds free superblocks (i.e. range of free blocks) within its batch.
@@ -112,6 +112,7 @@ uint32_t Sweeper_sweepSimpleBlock(MutatorThread *thread, BlockMeta *blockMeta,
         ObjectMeta *bytemapCursor = Bytemap_Get(bytemap, lineStart);
 
         FreeLineMeta *lastRecyclable = NULL;
+        uint32_t freeLines = 0;
         while (lineIndex < LINE_COUNT) {
             // If the line is marked, we need to unmark all objects in the line
             if (Line_IsMarked(lineMeta)) {
@@ -158,6 +159,7 @@ uint32_t Sweeper_sweepSimpleBlock(MutatorThread *thread, BlockMeta *blockMeta,
                     bytemapCursor = Bytemap_NextLine(bytemapCursor);
                 }
                 lastRecyclable->size = size;
+                freeLines += size;
             }
         }
         // If there is no recyclable line, the block is unavailable
@@ -166,8 +168,10 @@ uint32_t Sweeper_sweepSimpleBlock(MutatorThread *thread, BlockMeta *blockMeta,
 
             assert(BlockMeta_FirstFreeLine(blockMeta) >= 0);
             assert(BlockMeta_FirstFreeLine(blockMeta) < LINE_COUNT);
-            atomic_fetch_add_explicit(&allocator->recycledBlockCount, 1,
+            atomic_fetch_add_explicit(&blockAllocator.recycledBlockCount, 1,
                                       memory_order_relaxed);
+            atomic_fetch_add_explicit(&blockAllocator.recycledFreeLineCount,
+                                      freeLines, memory_order_relaxed);
 
 #ifdef GC_ASSERTIONS
             blockMeta->debugFlag = dbg_partial_free;
@@ -286,9 +290,9 @@ uint32_t Sweeper_sweepSuperblock(LargeAllocator *allocator,
                                                    block_superblock_start, 1);
             } else {
                 // If we cross the current batch, then it is not to mark a
-                // block_superblock_tail to block_superblock_start. The other
+                // block_superblock_middle to block_superblock_start. The other
                 // sweeper threads could be in the middle of skipping
-                // block_superblock_tail s. Then creating the superblock will
+                // block_superblock_middle s. Then creating the superblock will
                 // be done by Heap_lazyCoalesce
                 BlockMeta_SetFlag(lastBlock, block_superblock_start_me);
             }
@@ -307,30 +311,13 @@ uint32_t Sweeper_sweepSuperblock(LargeAllocator *allocator,
     return freeCount;
 }
 
-static MutatorThread *Sweep_SelectMutatorThread() {
-    static atomic_uint_fast32_t sweepCounter;
-    int sweepId = atomic_fetch_add(&sweepCounter, 1);
-    int threadId = sweepId % mutatorThreadsCount;
-    atomic_thread_fence(memory_order_acquire);
-    MutatorThreads thread = mutatorThreads;
-    for (int i = 0; i < threadId && thread->next != NULL; i++) {
-        thread = thread->next;
-    }
-    return thread->value;
-}
-
-void Sweep_applyResult(SweepResult *result, BlockAllocator *blockAllocator,
-                       MutatorThread *optionalMutatorThread) {
-    MutatorThread *selectedThread = optionalMutatorThread;
-    if (selectedThread == NULL)
-        selectedThread = Sweep_SelectMutatorThread();
-    Allocator *allocator = &selectedThread->allocator;
+void Sweep_applyResult(SweepResult *result, BlockAllocator *blockAllocator) {
+    word_t *blockMetaStart = blockAllocator->blockMetaStart;
     {
         BlockMeta *first = result->recycledBlocks.first;
         if (first != NULL) {
-            BlockList_PushAll(&allocator->recycledBlocks,
-                              allocator->blockMetaStart, first,
-                              result->recycledBlocks.last);
+            BlockList_PushAll(&blockAllocator->recycledBlocks, blockMetaStart,
+                              first, result->recycledBlocks.last);
         }
     }
 
@@ -339,7 +326,7 @@ void Sweep_applyResult(SweepResult *result, BlockAllocator *blockAllocator,
         BlockMeta *first = item.first;
         if (first != NULL) {
             BlockList_PushAll(&blockAllocator->freeSuperblocks[i],
-                              allocator->blockMetaStart, first, item.last);
+                              blockMetaStart, first, item.last);
         }
     }
     SweepResult_clear(result);
@@ -382,11 +369,11 @@ void Sweeper_Sweep(Stats *stats, atomic_uint_fast32_t *cursorDone,
                  limit, limitIdx);
 
     // skip superblock_middle these are handled by the previous batch
-    while ((BlockMeta_IsSuperblockStartMe(first) ||
-            BlockMeta_IsSuperblockTail(first) ||
-            BlockMeta_IsCoalesceMe(first)) &&
-           first < limit) {
-        GC_LOG_DEBUG("Sweeper_Sweep SuperblockTail %p %" PRIu32, first,
+    // `first` may be past the end of block metadata once sweep is done.
+    while (first < limit && (BlockMeta_IsSuperblockStartMe(first) ||
+                             BlockMeta_IsSuperblockMiddle(first) ||
+                             BlockMeta_IsCoalesceMe(first))) {
+        GC_LOG_DEBUG("Sweeper_Sweep SuperblockMiddle %p %" PRIu32, first,
                      BlockMeta_GetBlockIndex(heap.blockMetaStart, first));
         startIdx += 1;
         first += 1;
@@ -424,7 +411,7 @@ void Sweeper_Sweep(Stats *stats, atomic_uint_fast32_t *cursorDone,
         assert(!BlockMeta_IsCoalesceMe(current));
         assert((reserveFirst != NULL && current >= reserveFirst &&
                 current < reserveLimit) ||
-               !BlockMeta_IsSuperblockTail(current));
+               !BlockMeta_IsSuperblockMiddle(current));
         assert(!BlockMeta_IsSuperblockStartMe(current));
         if (BlockMeta_IsReserved(current) ||
             (reserveFirst != NULL && current >= reserveFirst &&
@@ -514,10 +501,6 @@ void Sweeper_Sweep(Stats *stats, atomic_uint_fast32_t *cursorDone,
         currentBlockStart += WORDS_IN_BLOCK * size;
         lineMetas += LINE_COUNT * size;
     }
-#ifdef SCALANATIVE_MULTITHREADING_ENABLED
-    if (useThreadsIterator)
-        MutatorThreads_unlockRead();
-#endif
     BlockMeta *doneUntil = current;
     if (lastFreeBlockStart != NULL) {
         // Free blocks in the end or the entire batch is free
@@ -531,7 +514,11 @@ void Sweeper_Sweep(Stats *stats, atomic_uint_fast32_t *cursorDone,
 
     Stats_RecordTimeSync(stats, postsync_start_ns);
 
-    Sweep_applyResult(&sweepResult, &blockAllocator, recycleBlocksTo);
+    Sweep_applyResult(&sweepResult, &blockAllocator);
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    if (useThreadsIterator)
+        MutatorThreads_unlockRead();
+#endif
     // coalescing might be done by another thread
     // block_coalesce_me marks should be visible
     atomic_thread_fence(memory_order_release);
@@ -683,7 +670,7 @@ void Sweeper_AssertIsConsistent(Heap *heap) {
     while (current < limit) {
         assert(!BlockMeta_IsCoalesceMe(current));
         assert(!BlockMeta_IsSuperblockStartMe(current));
-        assert(!BlockMeta_IsSuperblockTail(current));
+        assert(!BlockMeta_IsSuperblockMiddle(current));
         assert(!BlockMeta_IsMarked(current));
 
         int size = 1;

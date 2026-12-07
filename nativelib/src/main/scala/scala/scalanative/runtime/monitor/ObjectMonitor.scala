@@ -39,6 +39,12 @@ private[monitor] class ObjectMonitor() {
   /** Thread selected for timed parking to alleviate rare deadlocks. */
   @volatile private var activeWaiterThread: Thread = _
 
+  /** Entry-list waiter that failed to acquire for longer than
+   *  StarvationThresholdNanos. The next exit transfers ownership directly to it
+   *  instead of releasing the monitor, so it cannot be barged again.
+   */
+  @volatile private var starvingThread: Thread = _
+
   /** Contenders CAS onto head; successor is tail (FIFO). Only owner manipulates
    *  for succession; wakee unlinks self on acquire.
    */
@@ -66,9 +72,10 @@ private[monitor] class ObjectMonitor() {
 
   @inline def enter(currentThread: Thread): Unit = {
     if (casOwnerThread(expected = null, currentThread)) ()
-    else if (ownerThread eq currentThread) recursion += 1
+    else if ((ownerThread eq currentThread) &&
+        NativeThread.currentNativeThread != null) recursion += 1
     else if (trySpinAndLock(currentThread)) ()
-    else enterMonitor(currentThread) // slowpath
+    else waitingOnMonitorEnter(enterMonitor(currentThread)) // slowpath
   }
 
   @inline def exit(currentThread: Thread): Unit = {
@@ -98,7 +105,12 @@ private[monitor] class ObjectMonitor() {
       throw new IllegalArgumentException(
         "nanosecond timeout value out of range"
       )
-    waitImpl(timeoutMillis * 1000000 + nanos)
+    // Saturate: a huge timeout must not wrap to a negative one
+    val maxMillis = (Long.MaxValue - nanos) / 1000000L
+    waitImpl(
+      if (timeoutMillis > maxMillis) Long.MaxValue
+      else timeoutMillis * 1000000L + nanos
+    )
   }
 
   @alwaysinline def isLockedBy(thread: Thread): Boolean = ownerThread eq thread
@@ -137,27 +149,31 @@ private[monitor] class ObjectMonitor() {
       @alwaysinline def MaxPollInterval = 1000000L // ns = 1ms
       var forcedTimedRecheck = node.consumeTimedParkHint()
 
-      NativeThread.currentNativeThread.state =
-        NativeThread.State.WaitingOnMonitorEnter
-      while (!tryLockThenSpin()) {
+      val native = NativeThread.currentNativeThread
+      val waitStart = System.nanoTime()
+      while (!(ownerThread eq currentThread) && !tryLockThenSpin()) {
+        if ((starvingThread eq null) &&
+            System.nanoTime() - waitStart > StarvationThresholdNanos)
+          casStarvingThread(null, currentThread)
         if (activeWaiterThread eq null)
           casActiveWaiterThread(null, currentThread)
-        NativeThread.currentNativeThread.state =
-          NativeThread.State.WaitingOnMonitorEnter
-        if (forcedTimedRecheck || hasUnmountedVThreads()) {
-          NativeThread.currentNativeThread.parkNanos(
-            recheckIntervalMs * 1000000L
-          )
+        if (awaitHandoff(currentThread)) ()
+        else if (forcedTimedRecheck || hasUnmountedVThreads()) {
+          if (native != null)
+            native.parkNanos(recheckIntervalMs * 1000000L)
+          else Thread.`yield`()
           recheckIntervalMs = (recheckIntervalMs * 8) min MaxRecheckIntervalMs
           forcedTimedRecheck = false
         } else {
           recheckIntervalMs = 1L
-          NativeThread.currentNativeThread.parkNanos(pollInterval)
+          if (native != null) native.parkNanos(pollInterval)
+          else Thread.`yield`()
           pollInterval = (pollInterval * 4) min MaxPollInterval
         }
         clearSuccessorAndFenceBeforeRetry(currentThread)
       }
 
+      if (starvingThread eq currentThread) starvingThread = null
       if (successorThread eq currentThread) successorThread = null
       if (activeWaiterThread eq currentThread) activeWaiterThread = null
       atomic_thread_fence(memory_order_seq_cst)
@@ -204,9 +220,17 @@ private[monitor] class ObjectMonitor() {
 
     if (successorThread eq currentThread) successorThread = null
     node.state = WaiterNode.Active
-    NativeThread.currentNativeThread.state = NativeThread.State.Running
     atomic_thread_fence(memory_order_seq_cst)
   }
+
+  // The starving waiter spins briefly so a handoff does not wait for unpark.
+  private def awaitHandoff(currentThread: Thread): Boolean =
+    (starvingThread eq currentThread) && {
+      val deadline = System.nanoTime() + StarvingSpinNanos
+      while (!(ownerThread eq currentThread) &&
+          System.nanoTime() < deadline) NativeThread.onSpinWait()
+      ownerThread eq currentThread
+    }
 
   private def exitMonitor(currentThread: Thread): Unit = {
     @alwaysinline def releaseOwnerThread() = {
@@ -288,9 +312,29 @@ private[monitor] class ObjectMonitor() {
         transformToDLL(cur.next, cur)
       }
 
+    // Direct handoff: the monitor is never observed free, so no barging.
+    // Re-checked on every iteration, a waiter may start starving after a
+    // release and re-acquire below.
+    @alwaysinline def handOffToStarving(): Boolean = {
+      val starving = starvingThread
+      starving != null && {
+        starvingThread = null
+        successorThread = starving
+        atomic_store_intptr(
+          ownerThreadPtr,
+          castObjectToRawPtr(starving),
+          memory_order_release
+        )
+        atomic_thread_fence(memory_order_seq_cst)
+        wakePlatformWaiter(starving)
+        true
+      }
+    }
+
     var looping = true
     while (looping) {
-      if (successorThread == null) {
+      if (handOffToStarving()) looping = false
+      else if (successorThread == null) {
         val w = entryList
         if (w != null) {
           transformToDLL(w, null)
@@ -318,6 +362,9 @@ private[monitor] class ObjectMonitor() {
     checkOwnership(currentThread)
     if (Thread.interrupted()) throw new InterruptedException()
 
+    // Read while this thread owns the monitor. Later, notify may set
+    // WaitingOnMonitorEnter on this thread while it is parked.
+    val stateBeforeWait = NativeThread.currentNativeThread.state
     val node = new WaiterNode(currentThread, WaiterNode.Waiting)
     atomic_thread_fence(memory_order_seq_cst)
 
@@ -329,11 +376,16 @@ private[monitor] class ObjectMonitor() {
 
     val savedRecursion = this.recursion
     this.recursion = 0
+    // A pinned VT waits like a platform thread.
+    val suspendsWhileWaiting = currentThread match {
+      case vt: VirtualThread => !vt.isPinned
+      case _                 => false
+    }
     // For VTs: place a sentinel on resumeForWait BEFORE releasing the monitor.
     // This guarantees (via monitor happens-before) that onExit will see the
     // sentinel and spin-wait for the real continuation resume instead of
     // falling back to LockSupport.unpark which would consume the parking permit.
-    if (currentThread.isInstanceOf[VirtualThread]) {
+    if (suspendsWhileWaiting) {
       node.resumeForWait = RESUME_SENTINEL
       node.resumeForWaitGeneration = 0L
     }
@@ -344,9 +396,12 @@ private[monitor] class ObjectMonitor() {
     // Virtual threads register blockForMonitorWait so wait() does not consume
     // the LockSupport permit and so the carrier is not parked (many VTs can wait).
     val interruped = currentThread.isInterrupted()
-    if (!interruped && !node.isNotified) {
+    // The monitor is released now: a failure to block must still re-acquire it
+    // below, otherwise the caller's monitor exit throws and hides the failure.
+    var blockFailure: Throwable = null
+    if (!interruped && !node.isNotified) try {
       currentThread match {
-        case vt: VirtualThread =>
+        case vt: VirtualThread if suspendsWhileWaiting =>
           vt.blockForMonitorWait(
             nanos,
             (resume: () => Unit, generation: Long) => {
@@ -355,11 +410,27 @@ private[monitor] class ObjectMonitor() {
               if (node.isNotified) vt.scheduleWithResume(resume, generation)
             }
           )
+        case vt: VirtualThread =>
+          // Notify unparks the carrier; keep the VT park permit intact.
+          vt.parkCarrierForMonitorWait(nanos)
         case _ =>
-          if (nanos == 0) LockSupport.park()
-          else LockSupport.parkNanos(nanos)
+          // Park until notified, interrupted or timed out. A pending
+          // LockSupport permit (e.g. restored after awaiting a module
+          // initialization) must not end the wait.
+          @alwaysinline def keepWaiting() =
+            node.state == WaiterNode.Waiting && !currentThread.isInterrupted()
+          if (nanos == 0) while (keepWaiting()) LockSupport.park()
+          else {
+            // Wraps for huge timeouts, the difference stays correct
+            val deadline = System.nanoTime() + nanos
+            var remaining = nanos
+            while (remaining > 0 && keepWaiting()) {
+              LockSupport.parkNanos(remaining)
+              remaining = deadline - System.nanoTime()
+            }
+          }
       }
-    }
+    } catch { case ex: Throwable => blockFailure = ex }
     // The wait continuation is no longer needed after wait() has resumed. Clear
     // it before monitor reentry so a stale wait resume cannot mask a later
     // resumeForEnter handoff on the same node.
@@ -390,20 +461,23 @@ private[monitor] class ObjectMonitor() {
 
     // Thread is alive again, wait for ownership
     // assert(ownerThread != currentThread, "before re-renter")
+    // A virtual thread may resume on another carrier.
     val nativeThread = NativeThread.currentNativeThread
     // assert(nativeThread.thread eq currentThread)
     nativeThread.state = NativeThread.State.WaitingOnMonitorEnter
-    (node.state: @switch) match {
-      case WaiterNode.Active =>
-        enter(currentThread)
-      case WaiterNode.InEnterQueue =>
-        enterMonitor(currentThread, node)
-      case _ =>
-        throw new IllegalMonitorStateException("internal state of thread")
-    }
-    nativeThread.state = NativeThread.State.Running
+    try {
+      (node.state: @switch) match {
+        case WaiterNode.Active =>
+          enter(currentThread)
+        case WaiterNode.InEnterQueue =>
+          enterMonitor(currentThread, node)
+        case _ =>
+          throw new IllegalMonitorStateException("internal state of thread")
+      }
+    } finally nativeThread.state = stateBeforeWait
     this.recursion = savedRecursion
     // assert(ownerThread == currentThread, "reenter")
+    if (blockFailure != null) throw blockFailure
 
     if (!wasNotified && Thread.interrupted()) {
       throw new InterruptedException()
@@ -543,6 +617,19 @@ private[monitor] class ObjectMonitor() {
     )
   }
 
+  @alwaysinline private def casStarvingThread(
+      expected: Thread,
+      value: Thread
+  ): Boolean = {
+    val expectedPtr = stackalloc[CVoidPtr]()
+    storeObject(expectedPtr, expected)
+    atomic_compare_exchange_intptr(
+      classFieldRawPtr(this, "starvingThread"),
+      expectedPtr,
+      castObjectToRawPtr(value)
+    )
+  }
+
   @alwaysinline private def casWaitList(
       ref: RawPtr,
       expected: WaiterNode,
@@ -655,6 +742,10 @@ private[monitor] class ObjectMonitor() {
 }
 
 private object ObjectMonitor {
+
+  /** How long an entry-list waiter may lose to barging threads. */
+  final val StarvationThresholdNanos = 1000000L
+  final val StarvingSpinNanos = 50000L
 
   /** Sentinel on WaiterNode.resumeForWait so ObjectMonitor spin-waits for real
    *  resume.

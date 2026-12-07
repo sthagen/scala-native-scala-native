@@ -11,6 +11,18 @@ import WinBaseApi.SecurityAttributes
 
 @extern
 object FileApi {
+
+  /** 1 if the handle is a symbolic link, 0 if not, -1 on error. */
+  @name("scalanative_is_symbolic_link")
+  def isSymbolicLink(handle: Handle): CInt = extern
+
+  @name("scalanative_read_symbolic_link")
+  def readSymbolicLink(
+      handle: Handle,
+      buffer: CWString,
+      capacity: DWord
+  ): CInt = extern
+
   private[windows] type PathMax = Nat.Digit3[Nat._2, Nat._6, Nat._0]
   private[windows] type FileName[C] = CArray[C, PathMax]
   private[windows] type AlternateFileName[C] =
@@ -55,6 +67,7 @@ object FileApi {
       templateFile: Handle
   ): Handle = extern
 
+  @blocking
   def CreateFileW(
       filename: CWString,
       desiredAccess: DWord,
@@ -141,6 +154,8 @@ object FileApi {
       lastWriteTime: Ptr[FileTime]
   ): Boolean = extern
 
+  def GetFileType(handle: Handle): DWord = extern
+
   def GetLogicalDriveStringsW(bufferLength: DWord, buffer: CWString): DWord =
     extern
 
@@ -221,10 +236,21 @@ object FileApi {
       nNumberOfBytesToUnlockLow: DWord,
       nNumberOfBytesToUnlockHigh: DWord
   ): Boolean = extern
+
+  def UnlockFileEx(
+      hfile: Handle,
+      dwReserved: DWord,
+      nNumberOfBytesToUnlockLow: DWord,
+      nNumberOfBytesToUnlockHigh: DWord,
+      lpOverlapped: Ptr[OVERLAPPED]
+  ): Boolean = extern
 }
 
 object FileApiExt {
   final val MAX_PATH = 260.toUInt
+
+  final val FILE_TYPE_DISK = 1.toUInt
+  final val FILE_TYPE_CHAR = 2.toUInt
 
   // File Pointer Move Methods
   final val FILE_BEGIN = 0.toUInt

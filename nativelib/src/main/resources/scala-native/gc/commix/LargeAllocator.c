@@ -5,11 +5,12 @@
 #include <string.h>
 #include "LargeAllocator.h"
 #include "immix_commix/utils/MathUtils.h"
-#include "Object.h"
+#include "immix_commix/Object.h"
 #include "State.h"
 #include "Sweeper.h"
 #include "shared/Log.h"
 #include "immix_commix/headers/ObjectHeader.h"
+#include "immix_commix/References.h"
 #include "shared/ThreadUtil.h"
 
 inline static int LargeAllocator_sizeToLinkedListIndex(size_t size) {
@@ -186,9 +187,9 @@ word_t *LargeAllocator_tryAlloc(LargeAllocator *allocator,
 
 INLINE
 word_t *LargeAllocator_lazySweep(LargeAllocator *largeAllocator, Heap *heap,
-                                 uint32_t size) {
+                                 size_t size) {
     word_t *object = NULL;
-    GC_LOG_DEBUG("Sweeper_LazySweepLarge (%" PRIu32 ") => %" PRIu32, size,
+    GC_LOG_DEBUG("Sweeper_LazySweepLarge (%zu) => %" PRIu32, size,
                  (uint32_t)MathUtils_DivAndRoundUp(size, BLOCK_TOTAL_SIZE));
     // lazy sweep will happen
     Stats_DefineOrNothing(stats, heap->stats);
@@ -205,20 +206,53 @@ word_t *LargeAllocator_lazySweep(LargeAllocator *largeAllocator, Heap *heap,
     while (object == NULL && !Sweeper_IsSweepDone(heap)) {
         object = LargeAllocator_tryAlloc(largeAllocator, size);
         if (object == NULL) {
+            // A collecting mutator can be waiting for this native allocation
+            // loop to stop. No allocator/list lock is held here.
+            scalanative_GC_yield();
             thread_yield();
             atomic_thread_fence(memory_order_acquire);
         }
     }
+    // Coalescing, and growth after the collection, can free blocks between
+    // the last attempt above and the end of the sweep.
+    if (object == NULL)
+        object = LargeAllocator_tryAlloc(largeAllocator, size);
     Stats_RecordTime(stats, end_ns);
     Stats_RecordEvent(stats, event_sweep, start_ns, end_ns);
     return object;
 }
 
-word_t *LargeAllocator_Alloc(Heap *heap, uint32_t size) {
+// Yields to collections, as the lazy sweep's wait does
+static void LargeAllocator_waitForSweep(Heap *heap) {
+    while (!Sweeper_IsSweepDone(heap)) {
+        scalanative_GC_yield();
+        thread_yield();
+        atomic_thread_fence(memory_order_acquire);
+    }
+}
+
+word_t *LargeAllocator_Alloc(Heap *heap, size_t size) {
 
     assert(size % ALLOCATION_ALIGNMENT == 0);
     assert(size >= MIN_BLOCK_SIZE);
+    // Larger than the heap can grow, and its block count may not even fit in
+    // 32 bits: only an OutOfMemoryError remains, allocated in the emergency
+    // block. Soft referents are cleared before it, as before any such error;
+    // the collection also refills the emergency block after an earlier error
+    // took it, otherwise the error would be the preallocated fallback, without
+    // a stack trace of its own. The block is refilled when the concurrent
+    // sweep that follows the collection ends, so that sweep is waited for.
+    if (size > heap->maxHeapSize) {
+        // Retried: a call that loses the race to an ordinary collection by
+        // another thread only waits for it
+        uint64_t clearings = References_SoftClearings();
+        while (References_SoftClearings() == clearings)
+            Heap_Collect(heap, true, true);
+        LargeAllocator_waitForSweep(heap);
+        Heap_ThrowOutOfMemory(heap);
+    }
     LargeAllocator *largeAllocator = &currentMutatorThread->largeAllocator;
+    bool clearSoft = false;
     // Retry the full recovery sequence (lazy sweep, collect, lazy sweep, grow)
     // until an allocation succeeds or Heap_Grow exits with OOM. A single
     // tryAlloc after Heap_Grow can race with another mutator stealing the
@@ -240,7 +274,7 @@ word_t *LargeAllocator_Alloc(Heap *heap, uint32_t size) {
         }
 
         // Another thread collects instead. Retry before growing the heap.
-        if (!Heap_Collect(heap, true))
+        if (!Heap_Collect(heap, true, clearSoft))
             continue;
 
         object = LargeAllocator_tryAlloc(largeAllocator, size);
@@ -251,14 +285,19 @@ word_t *LargeAllocator_Alloc(Heap *heap, uint32_t size) {
             object = LargeAllocator_lazySweep(largeAllocator, heap, size);
             if (object != NULL)
                 goto done;
+        } else {
+            // The sweep may have ended after the attempt above.
+            object = LargeAllocator_tryAlloc(largeAllocator, size);
+            if (object != NULL)
+                goto done;
         }
 
         size_t increment = MathUtils_DivAndRoundUp(size, BLOCK_TOTAL_SIZE);
         uint32_t pow2increment = 1U << MathUtils_Log2Ceil(increment);
         if (!Heap_TryGrow(heap, pow2increment) &&
-            !Heap_TryGrow(heap, (uint32_t)increment)) {
+            !Heap_TryGrow(heap, (uint32_t)increment) &&
+            !References_RetryClearingSoft(&clearSoft))
             Heap_ThrowOutOfMemory(heap);
-        }
     } while (true);
     return NULL; // unreachable
 }

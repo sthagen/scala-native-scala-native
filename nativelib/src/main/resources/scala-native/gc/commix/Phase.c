@@ -30,8 +30,8 @@ PSEMNAMLEN characters. Else, we stick to POSIX compliance:
 The +1 accounts for the null char at the end of the name
 */
 #ifdef __APPLE__
-#include <sys/posix_sem.h>
-#define SEM_MAX_LENGTH PSEMNAMLEN + 1
+// PSEMNAMLEN from <sys/posix_sem.h>, the header is not a part of iOS SDK
+#define SEM_MAX_LENGTH 31 + 1
 #elif defined(_WIN32)
 #define SEM_MAX_LENGTH MAX_PATH + 1
 #define SEM_FAILED NULL
@@ -44,11 +44,11 @@ void Phase_Init(Heap *heap, uint32_t initialBlockCount) {
     char startWorkersName[SEM_MAX_LENGTH];
     char startMasterName[SEM_MAX_LENGTH];
 
-#if defined(__FreeBSD__)
-#define SEM_NAME_PREFIX "/" // FreeBSD semaphore names must start with '/'
+#if defined(__FreeBSD__) || defined(__NetBSD__)
+#define SEM_NAME_PREFIX "/" // BSD semaphore names must start with '/'
 #else
 #define SEM_NAME_PREFIX ""
-#endif // __FreeBSD__
+#endif
 
     snprintf(startWorkersName, SEM_MAX_LENGTH, SEM_NAME_PREFIX "mt_%d_commix",
              pid);
@@ -108,7 +108,8 @@ void Phase_MarkDone(Heap *heap) {
 }
 
 void Phase_Nullify(Heap *heap, Stats *stats) {
-    if (GreyList_Size(&heap->mark.foundWeakRefs) != 0) {
+    if (GreyList_Size(&heap->mark.foundWeakRefs) != 0 ||
+        WeakReferences_HasOverflow()) {
         uint64_t nullifyStart = Time_current_nanos();
         Phase_Set(heap, gc_nullify);
         // make sure all threads see the phase change
@@ -117,6 +118,7 @@ void Phase_Nullify(Heap *heap, Stats *stats) {
         GCThread_WakeMaster(heap);
         WeakReferences_NullifyUntilDone(heap, stats);
         Phase_Set(heap, gc_idle);
+        WeakReferences_NullifyOverflow(heap);
 
         uint64_t nullifyEnd = Time_current_nanos();
         Stats_RecordEvent(stats, event_nullify, nullifyStart, nullifyEnd);
@@ -182,8 +184,10 @@ void Phase_SweepDone(Heap *heap, Stats *stats) {
         Phase_Set(heap, gc_idle);
 
         Stats_RecordTime(stats, end_ns);
-        Stats_RecordEvent(stats, event_collection,
-                          heap->stats->collection_start_ns, end_ns);
+        if (heap->stats != NULL) {
+            Stats_RecordEvent(stats, event_collection,
+                              heap->stats->collection_start_ns, end_ns);
+        }
 
         jmx_stats_record_collection(heap->gcCollectionStart_ns,
                                     Time_current_nanos());

@@ -64,32 +64,47 @@ object Discover {
   private def filterExisting(paths: Seq[String]): Seq[String] =
     paths.filter(new File(_).exists())
 
-  /** Find default clang compilation options. */
+  /** Find default clang compilation options.
+   *
+   *  Include dirs come from `SCALANATIVE_INCLUDE_DIRS`; extra flags separated
+   *  by whitespace or semicolons are appended from
+   *  `SCALANATIVE_COMPILE_OPTIONS`.
+   */
   def compileOptions(): Seq[String] = {
-    val includes = {
-      val llvmIncludeDir =
-        Try(Process(s"$llvmConfigCLI --includedir").lineStream_!.toSeq)
-          .getOrElse(Seq.empty)
-      // dirs: standard, macports, brew M1 arm
-      val includeDirs =
-        getenv("SCALANATIVE_INCLUDE_DIRS")
-          .map(_.split(File.pathSeparatorChar).toSeq)
-          .getOrElse(
-            filterExisting(
-              Seq(
-                "/usr/local/include",
-                "/opt/local/include",
-                "/opt/homebrew/include"
-              )
+    // dirs: standard, macports, brew M1 arm
+    val includeDirs =
+      getenv("SCALANATIVE_INCLUDE_DIRS")
+        .map(_.split(File.pathSeparatorChar).toSeq)
+        .getOrElse(
+          filterExisting(
+            Seq(
+              "/usr/local/include",
+              "/opt/local/include",
+              "/opt/homebrew/include"
             )
           )
-
-      (includeDirs ++ llvmIncludeDir).map(s => s"-I$s")
-    }
-    includes :+ "-Qunused-arguments"
+        )
+    defaultCompileOptions(
+      includeDirs = includeDirs,
+      extraOptions = getenv("SCALANATIVE_COMPILE_OPTIONS").getOrElse("")
+    )
   }
 
-  /** Find default options passed to the system's native linker. */
+  // LLVM's own include dir is not added: it can shadow system headers such as
+  // unwind.h and may belong to a different toolchain than the configured clang.
+  private[scalanative] def defaultCompileOptions(
+      includeDirs: Seq[String],
+      extraOptions: String = ""
+  ): Seq[String] =
+    (includeDirs.map(s => s"-I$s") :+ "-Qunused-arguments") ++
+      splitOptions(extraOptions)
+
+  /** Find default options passed to the system's native linker.
+   *
+   *  Library dirs come from `SCALANATIVE_LIB_DIRS`; extra flags separated by
+   *  whitespace or semicolons, e.g. `-l<name>`, are appended from
+   *  `SCALANATIVE_LINKING_OPTIONS`.
+   */
   def linkingOptions(): Seq[String] = {
     val llvmLibDirs =
       Try(Process(s"$llvmConfigCLI --libdir").lineStream_!.toSeq)
@@ -107,20 +122,25 @@ object Discover {
     defaultLinkingOptions(
       libDirs = libDirs,
       llvmLibDirs = llvmLibDirs,
-      targetsMac = Platform.isMac
+      targetsMac = Platform.isMac,
+      extraOptions = getenv("SCALANATIVE_LINKING_OPTIONS").getOrElse("")
     )
   }
 
   private[scalanative] def defaultLinkingOptions(
       libDirs: Seq[String],
       llvmLibDirs: Seq[String],
-      targetsMac: Boolean
+      targetsMac: Boolean,
+      extraOptions: String = ""
   ): Seq[String] = {
     // On Darwin, adding LLVM's own libdir pollutes application links with
     // Homebrew runtime libraries such as libunwind and produces linker noise.
     val extraLibDirs = if (targetsMac) Nil else llvmLibDirs
-    (libDirs ++ extraLibDirs).map(s => s"-L$s")
+    (libDirs ++ extraLibDirs).map(s => s"-L$s") ++ splitOptions(extraOptions)
   }
+
+  private def splitOptions(options: String): Seq[String] =
+    options.split("[\\s;]+").filter(_.nonEmpty).toSeq
 
   private case class ClangInfo(
       majorVersion: Int,
@@ -305,6 +325,12 @@ object Discover {
   private def getenv(key: String): Option[String] =
     Option(System.getenv.get(key))
 
+  /** `SCALANATIVE_COMPACT_UNWIND=0`: keep DWARF unwind info on Apple. Part of
+   *  the build's cache keys, like the settings of the garbage collector.
+   */
+  private[scalanative] def compactUnwindOptOut: Boolean =
+    getenv("SCALANATIVE_COMPACT_UNWIND").contains("0")
+
   private object cache extends ContextBasedCache[NativeConfig, String, AnyRef]
 
   private[scalanative] object features {
@@ -324,6 +350,25 @@ object Discover {
               "Failed to detect version of clang, assuming opaque-pointers are not supported"
             )
             Unavailable
+        }
+      }
+
+    /** Compact unwind info for functions with a personality other than C++'s or
+     *  Objective-C's, which LLVM otherwise gives DWARF unwind info on Apple
+     *  platforms. Clang 17 added the flag. Apple linkers fail when more than
+     *  three personalities get compact unwind info; building with
+     *  `SCALANATIVE_COMPACT_UNWIND=0` keeps DWARF unwind info instead.
+     */
+    def compactUnwindNonCanonical(implicit
+        config: NativeConfig
+    ): FeatureSupport =
+      cache("compact-unwind-non-canonical") { _ =>
+        try {
+          if (compactUnwindOptOut) Unavailable
+          else if (clangInfo.majorVersion < 17) Unavailable
+          else EnabledWithFlag("-femit-compact-unwind-non-canonical")
+        } catch {
+          case ex: Exception => Unavailable
         }
       }
 
@@ -349,7 +394,7 @@ object Discover {
     private var lastContext: Ctx = _
     def apply[T <: Value: ClassTag](
         key: Key
-    )(resolve: Ctx => T)(implicit context: Ctx): T = {
+    )(resolve: Ctx => T)(implicit context: Ctx): T = synchronized {
       lastContext match {
         case `context` =>
           val result = cachedValues.getOrElseUpdate(key, resolve(context))

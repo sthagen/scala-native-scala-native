@@ -29,6 +29,8 @@ void BlockAllocator_Init(BlockAllocator *blockAllocator, word_t *blockMetaStart,
     for (int i = 0; i < SUPERBLOCK_LIST_SIZE; i++) {
         BlockList_Init(&blockAllocator->freeSuperblocks[i]);
     }
+    BlockList_Init(&blockAllocator->recycledBlocks);
+    BlockList_Init(&blockAllocator->rejectedBlocks);
     BlockAllocator_Clear(blockAllocator);
 
     blockAllocator->blockMetaStart = blockMetaStart;
@@ -43,6 +45,7 @@ void BlockAllocator_Init(BlockAllocator *blockAllocator, word_t *blockMetaStart,
 
     blockAllocator->concurrent = false;
     blockAllocator->freeBlockCount = blockCount;
+    blockAllocator->sweptFreeBlockCount = blockCount;
 
     mutex_init(&blockAllocator->allocationLock);
 
@@ -242,7 +245,7 @@ BlockMeta *BlockAllocator_GetFreeSuperblock(BlockAllocator *blockAllocator,
 #ifdef GC_ASSERTIONS
         current->debugFlag = dbg_in_use;
 #endif
-        BlockMeta_SetFlag(current, block_superblock_tail);
+        BlockMeta_SetFlag(current, block_superblock_middle);
     }
     BlockAllocator_Release(blockAllocator);
     // not decrementing freeBlockCount, because it is only used after sweep
@@ -319,6 +322,8 @@ void BlockAllocator_AddFreeSuperblockLocal(BlockAllocator *blockAllocator,
     // blockAllocator->freeBlockCount += count;
     atomic_fetch_add_explicit(&blockAllocator->freeBlockCount, count,
                               memory_order_relaxed);
+    atomic_fetch_add_explicit(&blockAllocator->sweptFreeBlockCount, count,
+                              memory_order_relaxed);
 }
 
 void BlockAllocator_AddFreeSuperblock(BlockAllocator *blockAllocator,
@@ -341,6 +346,8 @@ void BlockAllocator_AddFreeSuperblock(BlockAllocator *blockAllocator,
     BlockAllocator_splitAndAdd(blockAllocator, superblock, count);
     // blockAllocator->freeBlockCount += count;
     atomic_fetch_add_explicit(&blockAllocator->freeBlockCount, count,
+                              memory_order_relaxed);
+    atomic_fetch_add_explicit(&blockAllocator->sweptFreeBlockCount, count,
                               memory_order_relaxed);
 }
 
@@ -377,6 +384,8 @@ void BlockAllocator_AddFreeBlocks(BlockAllocator *blockAllocator,
     // blockAllocator->freeBlockCount += count;
     atomic_fetch_add_explicit(&blockAllocator->freeBlockCount, count,
                               memory_order_relaxed);
+    atomic_fetch_add_explicit(&blockAllocator->sweptFreeBlockCount, count,
+                              memory_order_relaxed);
 }
 
 void BlockAllocator_FinishCoalescing(BlockAllocator *blockAllocator) {
@@ -387,9 +396,14 @@ void BlockAllocator_Clear(BlockAllocator *blockAllocator) {
     for (int i = 0; i < SUPERBLOCK_LIST_SIZE; i++) {
         BlockList_Clear(&blockAllocator->freeSuperblocks[i]);
     }
+    BlockList_Clear(&blockAllocator->recycledBlocks);
+    BlockList_Clear(&blockAllocator->rejectedBlocks);
+    blockAllocator->recycledBlockCount = 0;
+    blockAllocator->recycledFreeLineCount = 0;
     // sweeping is about to start, use concurrent data structures
     blockAllocator->concurrent = true;
     blockAllocator->freeBlockCount = 0;
+    blockAllocator->sweptFreeBlockCount = 0;
     blockAllocator->smallestSuperblock.cursor = NULL;
     blockAllocator->smallestSuperblock.limit = NULL;
     BlockRange_Clear(&blockAllocator->coalescingSuperblock);
@@ -444,6 +458,8 @@ void BlockAllocator_UseReserve(BlockAllocator *blockAllocator) {
     if (reserved != NULL) {
         BlockAllocator_splitAndAdd(blockAllocator, reserved,
                                    SWEEP_RESERVE_BLOCKS);
+        atomic_fetch_add_explicit(&blockAllocator->sweptFreeBlockCount,
+                                  SWEEP_RESERVE_BLOCKS, memory_order_relaxed);
     }
     BlockAllocator_Release(blockAllocator);
 }

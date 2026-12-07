@@ -3,6 +3,8 @@ package scala.scalanative
 import java.util.concurrent.locks.LockSupport
 import java.{lang => jl}
 
+import scala.annotation.nowarn
+
 import scala.scalanative.meta.LinktimeInfo.isMultithreadingEnabled
 import scalanative.annotation.alwaysinline
 import scalanative.runtime.Intrinsics._
@@ -52,6 +54,16 @@ package object runtime {
       )
   }
 
+  /** Initialize runtime for library usage.
+   */
+  private[runtime] def initLibrary(): Unit = {
+    // The native bootstrap has already discovered the host's actual stack.
+    // A library must not replace the host's alternate signal stack or guards.
+    OutOfMemory.preallocateFallback()
+    Thread.currentThread()
+    NativeThread.TLS.currentThreadInfo().isInitialized = true
+  }
+
   /** Initialize runtime with given arguments and return the rest as Java-style
    *  array.
    */
@@ -65,14 +77,14 @@ package object runtime {
       stackSize = 0 /* detect */
     )
     StackOverflowGuards.setup(isMainThread = true)
+    OpenFilesLimit.raiseOnStartup()
 
     OutOfMemory.preallocateFallback()
 
     val mainThread = Thread.currentThread()
     if (mainThread == null) {
       ffi.printf(
-        c"%s failed to initialize main java.lang.Thread\n",
-        StringConstants.snFatalErrorPrefix
+        c"ScalaNative Fatal Error: failed to initialize main java.lang.Thread\n"
       )
       System.exit(1)
     }
@@ -134,6 +146,7 @@ package object runtime {
     StackOverflowGuards.close()
   }
 
+  @nowarn("msg=Catching Throwable")
   private[scalanative] final def executeUncaughtExceptionHandler(
       handler: Thread.UncaughtExceptionHandler,
       thread: Thread,
@@ -237,18 +250,20 @@ package object runtime {
 
   @noinline
   @exported("scalanative_initializeModule")
+  @nowarn("msg=Catching Throwable")
   private[runtime] def initializeModule(
       ctor: unsafe.CFuncPtr1[AnyRef, Unit],
       moduleInstance: AnyRef,
       moduleSlot: unsafe.Ptr[AnyRef],
       cls: Class[_]
-  ): AnyRef = cls.synchronized {
+  ): AnyRef = {
     @alwaysinline def saveResult(instanceOrError: AnyRef): Unit =
       ffi.stdatomic.atomic_store_intptr(
         moduleSlot.rawptr,
         Intrinsics.castObjectToRawPtr(instanceOrError),
         ffi.stdatomic.memory_order.memory_order_release
       )
+    // Monitor slow paths may load this module, so enter only once it is complete.
     try {
       ctor(moduleInstance)
       saveResult(moduleInstance)
@@ -265,7 +280,7 @@ package object runtime {
     } finally {
       if (isMultithreadingEnabled)
         ModuleInitialization.completeForCurrentThread()
-      cls.notifyAll()
+      cls.synchronized(cls.notifyAll())
     }
   }
 
@@ -283,43 +298,65 @@ package object runtime {
   private def waitForModuleInitializationMultithreaded(
       moduleSlot: unsafe.Ptr[AnyRef],
       cls: Class[_]
-  ): AnyRef = cls.synchronized {
-    while (true) {
-      // The slot can contain one of the 3 values:
-      // - Fully initialized object of type `cls`
-      // - ExceptionInInitializerError object set by exception cought when executing constructor
-      // - Stackallocated initialization context created by the owner thread during initialization
-      val moduleRef = ffi.stdatomic.atomic_load_intptr(
-        moduleSlot.rawptr,
-        ffi.stdatomic.memory_order.memory_order_acquire
-      )
-      if (ModuleInitialization.isContext(moduleRef)) {
-        // A stack-local InitializationContext is valid only while its owner is
-        // initializing under this monitor. Competing threads wait and recheck
-        // after the owner publishes the completed module.
-        val initializingInstance =
-          ModuleInitialization.instanceForCurrentThread(moduleRef)
-        if (initializingInstance != null) return initializingInstance
-        cls.wait()
-      } else {
-        // Assumes Class[?] is always 1st filed in the object header
-        val rtti = Intrinsics.loadObject(moduleRef)
-        if (rtti eq cls)
-          return Intrinsics.castRawPtrToObject(moduleRef) // happy-path
+  ): AnyRef = {
+    // Modules loaded by this wait are awaited by spinning in module_load.c
+    // instead of recursing. Virtual threads can unmount here, so not for them.
+    val isPlatformThread = !Thread.currentThread().isInstanceOf[VirtualThread]
+    val isNested = isPlatformThread && ModuleInitialization.setAwaiting(true)
+    // Not an interruption point: keep waiting, restore the status at the end.
+    var interrupted = false
+    def awaitNotification(): Unit =
+      try cls.wait()
+      catch { case _: InterruptedException => interrupted = true }
 
-        if (rtti eq classOf[ExceptionInInitializerError]) {
-          val ex: ExceptionInInitializerError = Intrinsics
-            .castRawPtrToObject(moduleRef)
-            .asInstanceOf[ExceptionInInitializerError]
-          throw new NoClassDefFoundError(
-            s"Could not initialize class ${cls.getName()}"
-          ).initCause(ex)
+    try
+      cls.synchronized {
+        while (true) {
+          // The slot can contain one of the 3 values:
+          // - Fully initialized object of type `cls`
+          // - ExceptionInInitializerError object set by exception cought when executing constructor
+          // - Stackallocated initialization context created by the owner thread during initialization
+          val moduleRef = ffi.stdatomic.atomic_load_intptr(
+            moduleSlot.rawptr,
+            ffi.stdatomic.memory_order.memory_order_acquire
+          )
+          if (ModuleInitialization.isContext(moduleRef)) {
+            // A stack-local InitializationContext is valid only while its owner
+            // is initializing. Competing threads wait for its notification.
+            val initializingInstance =
+              ModuleInitialization.instanceForCurrentThread(moduleRef)
+            if (initializingInstance != null) return initializingInstance
+            awaitNotification()
+          } else {
+            // Assumes Class[?] is always 1st filed in the object header
+            val rtti = Intrinsics.loadObject(moduleRef)
+            if (rtti eq cls)
+              return Intrinsics.castRawPtrToObject(moduleRef) // happy-path
+
+            if (rtti eq classOf[ExceptionInInitializerError]) {
+              val ex: ExceptionInInitializerError = Intrinsics
+                .castRawPtrToObject(moduleRef)
+                .asInstanceOf[ExceptionInInitializerError]
+              throw new NoClassDefFoundError(
+                s"Could not initialize class ${cls.getName()}"
+              ).initCause(ex)
+            }
+
+            awaitNotification()
+          }
         }
-
-        cls.wait()
+        ??? // Unreachable
+      }
+    finally {
+      if (interrupted) Thread.currentThread().interrupt()
+      if (isPlatformThread && !isNested) {
+        ModuleInitialization.setAwaiting(false)
+        // This wait can run inside a park, e.g. one loading a module, and
+        // consume its permit. Restore it; a spurious wakeup is allowed.
+        val nativeThread = NativeThread.currentNativeThread
+        if (nativeThread != null) nativeThread.unpark()
       }
     }
-    ??? // Unreachable
   }
 
   private def waitForModuleInitializationSingleThreaded(
@@ -361,6 +398,11 @@ package object runtime {
     def close(): Unit = extern
   }
 
+  @extern private[runtime] object OpenFilesLimit {
+    @name("scalanative_raiseOpenFilesLimitOnStartup")
+    def raiseOnStartup(): Unit = extern
+  }
+
   @extern private[runtime] object ModuleInitialization {
     @name("scalanative_isModuleInitializationContext")
     def isContext(context: RawPtr): Boolean = extern
@@ -370,6 +412,10 @@ package object runtime {
 
     @name("scalanative_completeModuleInitializationForCurrentThread")
     def completeForCurrentThread(): Unit = extern
+
+    /** Returns the previous value. */
+    @name("scalanative_setAwaitingModuleInitialization")
+    def setAwaiting(value: Boolean): Boolean = extern
   }
 
 }

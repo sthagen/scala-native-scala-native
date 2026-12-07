@@ -4,6 +4,7 @@ package nscplugin
 import scala.annotation.{switch, tailrec}
 import scala.collection.mutable
 import scala.tools.nsc
+import scala.tools.nsc.Reporting.WarningCategory
 
 import scalanative.nscplugin.NirPrimitives._
 import scalanative.util.ScopedVar.scoped
@@ -189,8 +190,16 @@ trait NirGenExpr[G <: nsc.Global with Singleton] { self: NirGenPhase[G] =>
         genExpr(label.rhs)
       } else
         withFreshBlockScope(label.rhs.pos) { _ =>
+          // In a trait with a self-type, `_$this` is typed as the self-type
+          val thisSym = label.params.head.tpe.typeSymbol
+          val self =
+            if (thisSym.isSubClass(curClassSym.get)) params.head
+            else {
+              implicit val pos: nir.SourcePosition = label.rhs.pos
+              buf.as(genType(curClassSym.tpe), params.head, unwind)
+            }
           scoped(
-            curMethodThis := Some(params.head)
+            curMethodThis := Some(self)
           )(genExpr(label.rhs))
         }
     }
@@ -453,10 +462,22 @@ trait NirGenExpr[G <: nsc.Global with Singleton] { self: NirGenPhase[G] =>
           nested.jumpExcludeUnitValue(retty)(mergen, res)
         }
       }
-      withFreshBlockScope(pos) { _ =>
-        nested.label(handler, Seq(excv))
-        val res = nested.genTryCatch(retty, excv, mergen, catches)
-        nested.jumpExcludeUnitValue(retty)(mergen, res)
+      // Exceptions thrown by the catch cases must still run the finalizer
+      val catchesHandler =
+        if (catches.isEmpty || finallyp.isEmpty) None else Some(fresh())
+      scoped(
+        curUnwindHandler := catchesHandler.orElse(curUnwindHandler.get)
+      ) {
+        withFreshBlockScope(pos) { _ =>
+          nested.label(handler, Seq(excv))
+          val res = nested.genTryCatch(retty, excv, mergen, catches)
+          nested.jumpExcludeUnitValue(retty)(mergen, res)
+        }
+      }
+      catchesHandler.foreach { finallyHandler =>
+        val exc = nir.Val.Local(fresh(), nir.Rt.Throwable)
+        nested.label(finallyHandler, Seq(exc))
+        nested.raise(exc, unwind)
       }
 
       // Append finally to the try/catch instructions and merge them back.
@@ -646,13 +667,14 @@ trait NirGenExpr[G <: nsc.Global with Singleton] { self: NirGenPhase[G] =>
       val elemty = genType(tpt.tpe)
       val values = genSimpleArgs(elems)
 
-      if (values.forall(_.isCanonical) && values.exists(v => !v.isZero)) {
+      if (values.forall(_.isCanonical) && values
+            .exists(v => !v.isDefaultValue)) {
         buf.arrayalloc(elemty, nir.Val.ArrayValue(elemty, values), unwind)
       } else {
         val alloc = buf.arrayalloc(elemty, nir.Val.Int(elems.length), unwind)
         values.zip(elems).zipWithIndex.foreach {
           case ((v, elem), i) =>
-            if (!v.isZero) {
+            if (!v.isDefaultValue) {
               buf.arraystore(elemty, alloc, nir.Val.Int(i), v, unwind)(
                 elem.pos.orElse(pos),
                 getScopeId
@@ -765,8 +787,11 @@ trait NirGenExpr[G <: nsc.Global with Singleton] { self: NirGenPhase[G] =>
           val rhs = genExpr(rhsp)
           val name = genFieldName(sym)
           if (sym.isExtern) {
-            val externTy = genExternType(sym.tpe)
-            genStoreExtern(externTy, sym, rhs)
+            if (!checkExternAssignable(sym, tree.pos)) nir.Val.Unit
+            else {
+              val externTy = genExternType(sym.tpe)
+              genStoreExtern(externTy, sym, rhs)
+            }
           } else {
             val ty = genType(sym.tpe)
             val qual = genExpr(qualp)
@@ -1246,6 +1271,10 @@ trait NirGenExpr[G <: nsc.Global with Singleton] { self: NirGenPhase[G] =>
       tree match {
         case _ if fun.symbol == ExternMethod =>
           fail(s"extern can be used only from non-inlined extern methods")
+        case _ if fun.symbol == ExternRedirectMethod =>
+          fail(
+            "externRedirect can be used only as the body of an extern method"
+          )
         case Apply(_: TypeApply, _) =>
           genApplyTypeApply(app)
         case Apply(Select(Super(_, _), _), _) =>
@@ -1269,7 +1298,7 @@ trait NirGenExpr[G <: nsc.Global with Singleton] { self: NirGenPhase[G] =>
                 appMeth.symbol == ArrayModule_genericApply &&
                 !elemtpt.tpe.typeSymbol.isBottomClass &&
                 !elemtpt.tpe.typeSymbol.isPrimitiveValueClass /* can happen via specialization.*/ =>
-        
+
           classTagEvidence.attachments.get[analyzer.MacroExpansionAttachment] match {
             case Some(att)
             if att.expandee.symbol.name == nme.materializeClassTag &&
@@ -1310,7 +1339,7 @@ trait NirGenExpr[G <: nsc.Global with Singleton] { self: NirGenPhase[G] =>
            treeInfo.isExprSafeToInline(nil) &&
            treeInfo.isQualifierSafeToElide(appMethQual) =>
           genArrayValue(TypeTree(elem.tpe.widen), elem :: Nil)
-        
+
         // format: on
         case _ =>
           val sym = fun.symbol
@@ -1956,10 +1985,6 @@ trait NirGenExpr[G <: nsc.Global with Singleton] { self: NirGenPhase[G] =>
     }
 
     def binaryOperationType(lty: nir.Type, rty: nir.Type) = (lty, rty) match {
-      // Bug compatibility with scala/bug/issues/11253
-      case (nir.Type.Long, nir.Type.Float) =>
-        nir.Type.Double
-
       case (nir.Type.Ptr, _: nir.Type.RefKind) =>
         lty
 
@@ -2963,8 +2988,12 @@ trait NirGenExpr[G <: nsc.Global with Singleton] { self: NirGenPhase[G] =>
           val externTy = genExternMethodSig(sym).ret
           genLoadExtern(ty, externTy, sym)
         case Seq(valuep) =>
-          val externTy = genExternType(sym.tpe.paramss.flatten.last.tpe)
-          genStoreExtern(externTy, sym, genExpr(valuep))
+          val valueTpe = sym.tpe.paramss.flatten.last.tpe
+          if (!checkExternAssignable(sym, valuep.pos)) nir.Val.Unit
+          else {
+            val externTy = genExternType(valueTpe)
+            genStoreExtern(externTy, sym, genExpr(valuep))
+          }
       }
     }
 
@@ -2974,14 +3003,56 @@ trait NirGenExpr[G <: nsc.Global with Singleton] { self: NirGenPhase[G] =>
       assert(sym.isExtern, "loadExtern was not extern")
 
       val name = nir.Val.Global(genName(sym), nir.Type.Ptr)
-      val memoryOrder =
-        if (!sym.isVolatile) None
-        else Some(nir.MemoryOrder.Acquire)
+      val valueTpe = sym.tpe.finalResultType
+      if (isExternAddressType(valueTpe)) {
+        val cls = valueTpe.typeSymbol
+        genApplyNew(cls, cls.primaryConstructor, List(ValTree(name)()))
+      } else if (sym.hasAnnotation(ByAddressClass)) {
+        fromExtern(ty, name)
+      } else {
+        val memoryOrder =
+          if (!sym.isVolatile) None
+          else Some(nir.MemoryOrder.Acquire)
 
-      fromExtern(
-        ty,
-        buf.load(externTy, name, unwind, memoryOrder)
-      )
+        fromExtern(
+          ty,
+          buf.load(externTy, name, unwind, memoryOrder)
+        )
+      }
+    }
+
+    /** Extern globals of these types denote the C object itself, so reading
+     *  them yields its address instead of loading its contents.
+     */
+    private def isExternAddressType(tpe: Type): Boolean = {
+      val sym = tpe.dealiasWiden.typeSymbol
+      sym.isFixedSizeArray || sym.isAnonymousStruct
+    }
+
+    private def externVariable(sym: Symbol): Symbol =
+      if (sym.isSetter) sym.getterIn(sym.owner) else sym
+
+    private def checkExternAssignable(
+        sym: Symbol,
+        pos: global.Position
+    ): Boolean = {
+      val variable = externVariable(sym)
+      val tpe = variable.tpe.finalResultType
+      val name = variable.getterName.decoded
+      if (isExternAddressType(tpe)) {
+        reporter.error(
+          pos,
+          s"Cannot assign to extern variable $name of type $tpe, it is bound to the C object itself. " +
+            "Modify its elements or fields instead."
+        )
+        false
+      } else if (variable.hasAnnotation(ByAddressClass)) {
+        reporter.error(
+          pos,
+          s"Cannot assign to extern variable $name annotated with @byAddress, it is bound to the address of the C object."
+        )
+        false
+      } else true
     }
 
     def genStoreExtern(externTy: nir.Type, sym: Symbol, value: nir.Val)(implicit
@@ -3093,10 +3164,13 @@ trait NirGenExpr[G <: nsc.Global with Singleton] { self: NirGenPhase[G] =>
             externType match {
               case nir.Type.Ptr | _: nir.Type.RefKind => value
               case _                                  =>
-                reporter.warning(
+                // Allows suppressing with @nowarn
+                runReporting.warning(
                   argp.pos,
                   s"Passing null as argument of type ${paramTpe} to the extern method is unsafe. " +
-                    s"The argument would be unboxed to primitive value of type $externType."
+                    s"The argument would be unboxed to primitive value of type $externType.",
+                  WarningCategory.Other,
+                  curMethodSym.get
                 )
                 nir.Val.Zero(unboxedType)
             }

@@ -29,11 +29,12 @@ class RandomAccessFile private (
     )
   def this(name: String, mode: String) = this(new File(name), mode)
 
+  // All reads and writes go through the one channel and its position lock.
   private lazy val in =
-    new DataInputStream(new FileInputStream(fd, Some(file)))
+    new DataInputStream(FileChannelImpl.newInputStream(channel))
   private lazy val out =
-    new DataOutputStream(new FileOutputStream(fd, Some(file)))
-  private lazy val channel =
+    new DataOutputStream(FileChannelImpl.newOutputStream(channel))
+  private val channel =
     new FileChannelImpl(
       fd,
       Some(file),
@@ -52,7 +53,7 @@ class RandomAccessFile private (
     fd
 
   def getFilePointer(): Long =
-    channel.position()
+    channel.streamPosition()
 
   def length(): Long =
     file.length()
@@ -146,20 +147,17 @@ class RandomAccessFile private (
     in.readUTF()
 
   def seek(pos: Long): Unit =
-    channel.position(pos)
+    channel.streamSeek(pos)
 
   def setLength(newLength: Long): Unit =
-    channel.truncate(newLength)
+    channel.streamTruncate(newLength)
 
   override def skipBytes(n: Int): Int =
     if (n <= 0) 0
     else {
       val currentPosition = getFilePointer()
-      val fileLength = length()
-      val toSkip =
-        if (currentPosition + n > fileLength) fileLength - currentPosition
-        else n.toLong
-      seek(toSkip)
+      val toSkip = Math.max(0L, Math.min(n.toLong, length() - currentPosition))
+      seek(currentPosition + toSkip)
       toSkip.toInt
     }
 

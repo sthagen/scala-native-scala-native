@@ -55,32 +55,34 @@ Some notes on the implementation:
     -   Character classes:
         -   Unions: `[a-d[m-p]]`
         -   Intersections: `[a-z&&[^aeiou]]`
-    -   Predefined character classes: `\h`, `\H`, `\v`, `\V`
-    -   Patterns:
-        -   Octal: `\0100` - use decimal or hexadecimal instead.
-        -   Two character Hexadecimal: `\xFF` - use `\x00FF` instead.
-        -   All alphabetic Unicode: `\uBEEF` - use hex `\xBEEF` instead.
-        -   Escape: `\e` - use `\u001B` instead.
     -   Java character function classes:
         -   `\p{javaLowerCase}`
         -   `\p{javaUpperCase}`
         -   `\p{javaWhitespace}`
         -   `\p{javaMirrored}`
-    -   Boundary matchers: `\G`, `\R`, `\Z`
+    -   Boundary matchers: `\G`, `\R`
     -   Possessive quantifiers: `X?+`, `X*+`, `X++`, `X{n}+`, `X{n,}+`,
         `X{n,m}+`
-    -   Lookaheads: `(?=X)`, `(?!X)`, `(?<=X)`, `(?<!X)`, `(?>X)`
+    -   Lookahead and lookbehind: `(?=X)`, `(?!X)`, `(?<=X)`, `(?<!X)`
+    -   Atomic groups: `(?>X)`
+    -   Backreferences: `\n`, `\k<name>`
     -   Options
         -   CANON_EQ
         -   COMMENTS
-        -   LITERAL
         -   UNICODE_CASE
         -   UNICODE_CHARACTER_CLASS
-        -   UNIX_LINES
     -   Patterns to match a Unicode binary property, such as
         `\p{isAlphabetic}` for a codepoint with the \'alphabetic\'
         property, are not supported. Often another pattern `\p{isAlpha}`
         may be used instead, `\p{isAlpha}` in this case.
+
+    Possessive quantifiers, lookaround, atomic groups and backreferences
+    need backtracking, which RE2 avoids to guarantee linear-time
+    matching. Patterns using them fail with a `PatternSyntaxException`
+    naming the unsupported construct. One exception: a backslash followed
+    by two or more octal digits, such as `\12`, is read as an octal
+    escape, so a pattern like `(a)\12` compiles but does not match what
+    it matches on the JVM, where `\12` is a backreference.
 
 3.  The reference Java 8 regex package does not support certain commonly
     used Perl expressions supported by this implementation of RE2. For
@@ -196,6 +198,12 @@ using networking will run almost identically using Scala Native.
 IPv6 will be used if any network interface on a system/node/host, other
 than the loopback interface, is configured to enable IPv6. Otherwise,
 IPv4 is used as before. Java has been using this approach for decades.
+
+IPv6 sockets are dual-stack: Scala Native clears the `IPV6_V6ONLY` socket
+option, so they also serve IPv4 peers through IPv4-mapped IPv6 addresses.
+This matters on FreeBSD and NetBSD, where `net.inet6.ip6.v6only=1` is the
+default. Systems which do not support dual-stack sockets at all, such as
+OpenBSD, use IPv4.
 
 Most people will not be able to determine if IPv6 or IPv4 is in use.
 Networks experts will, by using specialist tools.

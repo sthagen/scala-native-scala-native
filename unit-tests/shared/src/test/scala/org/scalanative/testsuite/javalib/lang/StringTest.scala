@@ -1,8 +1,10 @@
 package org.scalanative.testsuite.javalib.lang
 
 import java.lang._
-import java.nio.CharBuffer
-import java.nio.charset.{Charset, StandardCharsets}
+import java.nio.charset.{
+  Charset, CharsetDecoder, CharsetEncoder, CoderResult, StandardCharsets
+}
+import java.nio.{ByteBuffer, CharBuffer, ReadOnlyBufferException}
 
 import org.junit.Assert._
 import org.junit.{Ignore, Test}
@@ -11,6 +13,52 @@ import org.scalanative.testsuite.utils.AssertThrows.assertThrows
 import org.scalanative.testsuite.utils.Platform.executingInJVM
 
 class StringTest {
+
+  @Test def charsetEncoderCannotModifyStringStorage(): Unit = {
+    assertEncoderCannotModify("literal encoder storage")
+    val parent = new String(Array('x', 'a', 'b', 'c', 'y'))
+    assertEncoderCannotModify(parent.substring(1, 4))
+    assertEquals("xabcy", parent)
+  }
+
+  @scala.noinline
+  private def assertEncoderCannotModify(string: String): Unit = {
+    val original = string.toCharArray()
+    val originalHash = string.hashCode()
+    var retained: CharBuffer = null
+    val charset = new Charset("X-StringStorage", Array.empty[String]) {
+      def contains(other: Charset): scala.Boolean = other eq this
+      def newDecoder(): CharsetDecoder = StandardCharsets.US_ASCII.newDecoder()
+      def newEncoder(): CharsetEncoder = new CharsetEncoder(this, 1f, 1f) {
+        protected def encodeLoop(
+            in: CharBuffer,
+            out: ByteBuffer
+        ): CoderResult = {
+          retained = in.slice()
+          while (in.hasRemaining() && out.hasRemaining())
+            out.put(in.get().toByte)
+          if (in.hasRemaining()) CoderResult.OVERFLOW else CoderResult.UNDERFLOW
+        }
+      }
+    }
+    assertArrayEquals(
+      string.getBytes(StandardCharsets.US_ASCII),
+      string.getBytes(charset)
+    )
+    assertNotNull(retained)
+    // JVMs may supply a writable defensive copy. Either representation must
+    // protect the String, including after the encoder has returned.
+    if (!executingInJVM) {
+      assertTrue(retained.isReadOnly())
+      assertFalse(retained.hasArray())
+    }
+    try retained.put(0, '!')
+    catch { case _: ReadOnlyBufferException => () }
+    try retained.array()(retained.arrayOffset()) = '?'
+    catch { case _: UnsupportedOperationException => () }
+    assertArrayEquals(original, string.toCharArray())
+    assertEquals(originalHash, string.hashCode())
+  }
 
   @Test def stringArrayByteIntIntStringWithNullEncoding(): Unit = {
     assertThrows(
@@ -112,6 +160,11 @@ class StringTest {
     )
   }
 
+  @Test def codePointBeforeDoesNotLookBeforeSubstringStart(): Unit = {
+    val sub = "x\uD800\uDFFFd".substring(2)
+    assertEquals(0xdfff, sub.codePointBefore(1))
+  }
+
   @Test def codePointCountBeginIndexEndIndexWithInvalidBeginOrEndIndex()
       : Unit = {
     val data = "it becomes necessary"
@@ -127,6 +180,28 @@ class StringTest {
     )
   }
 
+  @Test def codePointCountUnpairedHighSurrogateBeforePair(): Unit = {
+    // U+D800 (unpaired), then U+D800 U+DC00 (a pair): 2 code points
+    assertEquals("whole string", 2, "\uD800\uD800\uDC00".codePointCount(0, 3))
+
+    // chars: a, U+D800 (unpaired), U+D800 U+DC00 (pair), b
+    val s = "a\uD800\uD800\uDC00b"
+    assertEquals("whole string with a and b", 4, s.codePointCount(0, 5))
+    // U+D800 (unpaired), then the pair
+    assertEquals("range 1 to 4", 2, s.codePointCount(1, 4))
+    // the range ends inside the pair: U+D800, U+D800, both unpaired
+    assertEquals("range 1 to 3", 2, s.codePointCount(1, 3))
+
+    /* substring shares the char array of the original string, so the range
+     * in the char array starts after 0. U+D800 (unpaired), then the pair.
+     */
+    assertEquals(
+      "substring",
+      2,
+      "x\uD800\uD800\uDC00".substring(1).codePointCount(0, 3)
+    )
+  }
+
   @Test def offsetByCodePoints(): Unit = {
     assertTrue("abc".offsetByCodePoints(0, 3) == 3)
     assertTrue("abc".offsetByCodePoints(1, 2) == 3)
@@ -136,6 +211,36 @@ class StringTest {
 
     assertTrue("\uD800\uDC00".offsetByCodePoints(0, 1) == 2)
     assertTrue("\uD800\uDC00".offsetByCodePoints(1, -1) == 0)
+
+    // "\uD800\uDC00" is one code point at indices 0 and 1
+    assertEquals(
+      "step back over the pair at index 0",
+      0,
+      "\uD800\uDC00".offsetByCodePoints(2, -1)
+    )
+    assertEquals(
+      "step back over the pair at index 1",
+      1,
+      "a\uD800\uDC00".offsetByCodePoints(3, -1)
+    )
+    assertEquals(
+      "step back over 'a', then over the pair at index 0",
+      0,
+      "\uD800\uDC00a".offsetByCodePoints(3, -2)
+    )
+
+    // substring shares the char array, so the range does not start at 0
+    assertEquals(
+      "step back over the pair at the start of a substring",
+      0,
+      "x\uD800\uDC00".substring(1).offsetByCodePoints(2, -1)
+    )
+    // "\uDC00" alone: the high surrogate before the range is not part of it
+    assertEquals(
+      "do not step back past the start of a substring",
+      0,
+      "\uD800\uDC00".substring(1).offsetByCodePoints(1, -1)
+    )
   }
 
   @Test def offsetByCodePointsUnpairedSurrogates(): Unit = {
@@ -1120,7 +1225,7 @@ class StringTest {
     assertEquals("fffffffd", String.format("%x", new Integer(-3)))
 
     // SN matches JVM (8 to 23) "fc", Scala.js original expected "fffffffc"
-    assertEquals("fc", String.format("%x", new java.lang.Byte(-4.toByte)))
+    assertEquals("fc", String.format("%x", new java.lang.Byte((-4).toByte)))
   }
 
   @Test def joinVarargs(): Unit = {

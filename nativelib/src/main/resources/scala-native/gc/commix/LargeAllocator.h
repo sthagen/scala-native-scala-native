@@ -1,7 +1,7 @@
 #ifndef IMMIX_LARGEALLOCATOR_H
 #define IMMIX_LARGEALLOCATOR_H
 
-#include "datastructures/Bytemap.h"
+#include "immix_commix/datastructures/Bytemap.h"
 #include "shared/GCTypes.h"
 #include "Constants.h"
 #include "immix_commix/headers/ObjectHeader.h"
@@ -26,7 +26,8 @@ typedef struct {
 void LargeAllocator_Init(LargeAllocator *allocator,
                          BlockAllocator *blockAllocator, Bytemap *bytemap,
                          word_t *blockMetaStart, word_t *heapStart);
-word_t *LargeAllocator_Alloc(Heap *heap, uint32_t objectSize);
+/** Allocates an object of `objectSize` bytes, or throws OutOfMemoryError. */
+word_t *LargeAllocator_Alloc(Heap *heap, size_t objectSize);
 void LargeAllocator_Clear(LargeAllocator *allocator);
 void LargeAllocator_AddChunk(LargeAllocator *allocator, Chunk *chunk,
                              size_t total_block_size);

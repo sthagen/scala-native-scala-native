@@ -13,6 +13,7 @@ private[codegen] object Generate {
   private implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
   private implicit val scopeId: nir.ScopeId = nir.ScopeId.TopLevel
   import Impl._
+  import ExternalThreadEntry._
 
   def apply(entry: Option[nir.Global.Top], defns: Seq[nir.Defn])(implicit
       meta: Metadata
@@ -30,14 +31,8 @@ private[codegen] object Generate {
       genDefnsExcludingGenerated()
       genInjects()
       entry.fold(genLibraryInit())(genMain(_))
-      genClassMetadata()
-      genTraitMetadata()
+      genTypeMetadata()
       genModuleAccessors()
-      genModuleArray()
-      genModuleArraySize()
-      genScanableTypesIds()
-      genWeakRefUtils()
-      genArrayIds()
 
       buf.toSeq
     }
@@ -48,24 +43,38 @@ private[codegen] object Generate {
 
     def genInjects(): Unit = {
       buf += InitDecl
+      buf += RegisterStaticRootsDecl
+      buf += RegisterReflectiveProxiesDecl
+      buf += meta.reflectiveProxies
+      buf ++= ThreadBootstrapDecls
       buf ++= Lower.injects
     }
 
-    def genClassMetadata(): Unit = {
-      meta.classes.foreach { cls =>
-        val rtti = meta.rtti(cls)
-        val pos = cls.position
-        buf += nir.Defn.Var(nir.Attrs.None, rtti.name, rtti.struct, rtti.value)(pos)
+    // RTTI of every class and trait, and its class list entry
+    def genTypeMetadata(): Unit = {
+      buf += ITable.emptyDefn
+      (meta.classes ++ meta.traits).foreach { info =>
+        val rtti = meta.rtti(info)
+        val pos = info.position
+        buf += meta.globalSections.define(
+          GlobalSections.ClassInfo,
+          nir.Defn.Var(nir.Attrs.None, rtti.name, rtti.struct, rtti.value)(pos)
+        )
+        buf += classListEntry(rtti)(pos)
       }
     }
 
-    def genTraitMetadata(): Unit = {
-      meta.traits.foreach { trt =>
-        val rtti = meta.rtti(trt)
-        val pos = trt.position
-        buf += nir.Defn.Var(nir.Attrs.None, rtti.name, rtti.struct, rtti.value)(pos)
-      }
-    }
+    // Lists the RTTI in the class list section iterated by Class.forName
+    private def classListEntry(rtti: RuntimeTypeInformation)(implicit pos: nir.SourcePosition): nir.Defn.Var =
+      meta.globalSections.define(
+        GlobalSections.ClassList,
+        nir.Defn.Var(
+          nir.Attrs.None,
+          rtti.name.owner.member(nir.Sig.Generated("classlist")),
+          nir.Type.Ptr,
+          rtti.const
+        )
+      )
 
     /* Generate set of instructions using common exception handling, generate method
      * would return 0 if would execute successfully exception and 1 in otherwise */
@@ -105,6 +114,7 @@ private[codegen] object Generate {
           ),
           nir.Next.None
         ),
+        nir.Inst.Let(nir.Op.Call(ThreadBootstrapFailedSig, ThreadBootstrapFailed, Seq.empty), nir.Next.None),
         nir.Inst.Ret(nir.Val.Int(1))
       )
     }
@@ -126,12 +136,41 @@ private[codegen] object Generate {
       }
     }
 
-    private def genGcInit(unwindProvider: () => nir.Next)(implicit fresh: nir.Fresh) = {
+    private def genMemoryInit(unwindProvider: () => nir.Next)(implicit fresh: nir.Fresh) = {
       def unwind: nir.Next = unwindProvider()
 
+      val gcInit = nir.Inst.Let(nir.Op.Call(InitSig, Init, Seq.empty), unwind)
+      // Runtime-owned static storage must be rooted before Scala initializers
+      // can inflate monitors or trigger a collection.
+      val registerRoots = nir.Inst.Let(nir.Op.Call(InitSig, RegisterStaticRoots, Seq.empty), unwind)
+      // Reflective calls look proxies up in the program's table
+      val registerProxies = nir.Inst.Let(
+        nir.Op.Call(
+          RegisterReflectiveProxiesSig,
+          RegisterReflectiveProxies,
+          Seq(nir.Val.Global(ReflectiveProxyTable.name, nir.Type.Ptr))
+        ),
+        unwind
+      )
+      Seq(gcInit, registerRoots, registerProxies)
+    }
+
+    private def genThreadBootstrap(library: Boolean, complete: Boolean)(implicit fresh: nir.Fresh): Seq[nir.Inst] = {
+      val status = nir.Val.Local(fresh(), nir.Type.Int)
+      val success = nir.Val.Local(fresh(), nir.Type.Bool)
+      val ready, rejected = fresh()
+      val call =
+        if (complete)
+          nir.Op.Call(ThreadBootstrapCompleteSig, ThreadBootstrapComplete, Seq(nir.Val.Bool(library)))
+        else
+          nir.Op.Call(ThreadBootstrapBeginSig, ThreadBootstrapBegin, Seq(nir.Val.Bool(library)))
       Seq(
-        // Init GC
-        nir.Inst.Let(nir.Op.Call(InitSig, Init, Seq.empty), unwind)
+        nir.Inst.Let(status.id, call, nir.Next.None),
+        nir.Inst.Let(success.id, nir.Op.Comp(nir.Comp.Ieq, nir.Type.Int, status, nir.Val.Int(0)), nir.Next.None),
+        nir.Inst.If(success, nir.Next.Label(ready, Nil), nir.Next.Label(rejected, Nil)),
+        nir.Inst.Label(rejected, Nil),
+        nir.Inst.Ret(nir.Val.Int(1)),
+        nir.Inst.Label(ready, Nil)
       )
     }
 
@@ -145,9 +184,16 @@ private[codegen] object Generate {
         LibraryInitName,
         LibraryInitSig,
         withExceptionHandler { unwindProvider =>
+          val rt = nir.Val.Local(fresh(), Runtime)
           Seq(nir.Inst.Label(fresh(), Nil)) ++
-            genGcInit(unwindProvider) ++
-            genClassInitializersCalls(unwindProvider)
+            genThreadBootstrap(library = true, complete = false) ++
+            genMemoryInit(unwindProvider) ++
+            Seq(
+              nir.Inst.Let(rt.id, nir.Op.Module(Runtime.name), unwindProvider()),
+              nir.Inst.Let(nir.Op.Call(RuntimeInitLibrarySig, RuntimeInitLibrary, Seq(rt)), unwindProvider())
+            ) ++
+            genClassInitializersCalls(unwindProvider) ++
+            genThreadBootstrap(library = true, complete = true)
         }
       )
     }
@@ -172,7 +218,8 @@ private[codegen] object Generate {
 
           def unwind = unwindProvider()
           Seq(nir.Inst.Label(fresh(), Seq(argc, argv))) ++
-            genGcInit(unwindProvider) ++
+            genThreadBootstrap(library = false, complete = false) ++
+            genMemoryInit(unwindProvider) ++
             genClassInitializersCalls(unwindProvider) ++
             Seq(
               nir.Inst.Let(rt.id, nir.Op.Module(Runtime.name), unwind),
@@ -180,7 +227,8 @@ private[codegen] object Generate {
                 arr.id,
                 nir.Op.Call(RuntimeInitSig, RuntimeInit, Seq(rt, argc, argv)),
                 unwind
-              ),
+              )
+            ) ++ genThreadBootstrap(library = false, complete = true) ++ Seq(
               nir.Inst.Let(
                 nir.Op.Call(entryMainTy, entryMainMethod, Seq(arr)),
                 unwind
@@ -198,7 +246,7 @@ private[codegen] object Generate {
       )
       val LoadModuleDecl = nir.Defn.Declare(
         nir.Attrs.None.withIsExtern(true),
-        extern("__scalanative_loadModule"),
+        Extern("__scalanative_loadModule"),
         LoadModuleSig
       )
       val LoadModule = nir.Val.Global(LoadModuleDecl.name, nir.Type.Ptr)
@@ -237,7 +285,7 @@ private[codegen] object Generate {
               instanceVal
             )
 
-            buf += instanceDefn
+            buf += meta.globalSections.define(GlobalSections.GlobalObjects, instanceDefn)
           } else {
             val initSig = nir.Type.Function(Seq(clsTy), nir.Type.Unit)
             val init = nir.Val.Global(name.member(nir.Sig.Ctor(Seq.empty)), nir.Type.Ptr)
@@ -245,19 +293,22 @@ private[codegen] object Generate {
             val loadName = name.member(nir.Sig.Generated("load"))
             val loadSig = nir.Type.Function(Seq.empty, clsTy)
 
-            val selectSlot = nir.Op.Elem(
-              nir.Type.Ptr,
-              nir.Val.Global(moduleArrayName, nir.Type.Ptr),
-              Seq(nir.Val.Int(meta.moduleArray.index(cls)))
+            // The module instance, null until initialized. Stored with other
+            // global objects, which the GC scans as roots.
+            val slotName = name.member(nir.Sig.Generated("slot"))
+            buf += meta.globalSections.define(
+              GlobalSections.GlobalObjects,
+              nir.Defn.Var(nir.Attrs.None, slotName, nir.Type.Ptr, nir.Val.Null)
             )
+            val selectSlot = nir.Op.Copy(nir.Val.Global(slotName, nir.Type.Ptr))
 
             /*  singlethreaded module load
              *  Uses simplified algorithm with lower overhead
-             *  val instance = module[moduleId]
+             *  val instance = module$slot
              *  if (instance != null) instance
              *  else {
              *    val instance = alloc
-             *    module[moduleId] = instance
+             *    module$slot = instance
              *    moduleCtor(instance)
              *    instance
              *  }
@@ -288,22 +339,83 @@ private[codegen] object Generate {
             }
 
             /*  // Multithreading-safe module load
-             *  val slot = modules.at(moduleId)
-             *  return __scalanative_loadModule(slot, rtti, size, ctor)
+             *  val slot = &module$slot
+             *  val instance = atomic_load(slot, acquire)
+             *  if (instance != null && (instance & 1) == 0 && instance.rtti == rtti) instance
+             *  else __scalanative_loadModule(slot, rtti, size, ctor)
              *
              *  Underlying C function implements the main logic of module initialization and synchronization.
-             *  Safety of safe multithreaded initialization comes with the increased complexity and overhead.
+             *  Its fast path (`__scalanative_loadModule` in module_load.c) is duplicated here: without LTO
+             *  the C function is never inlined, so every module access would pay an out-of-line call.
+             *  The tag bit rejects an in-progress InitializationContext, the rtti check rejects
+             *  anything else that is not the initialized instance, exactly like the C fast path.
              *  For single-threaded usage we use the old implementation
              */
             def loadMultithreadingSafeImpl: Seq[nir.Inst] = {
               val size = meta.layout(cls).size
               val rtti = meta.rtti(cls).const
 
+              val checkTag = fresh()
+              val checkRtti = fresh()
+              val slow = fresh()
+              val notNull = nir.Val.Local(fresh(), nir.Type.Bool)
+              val asLong = nir.Val.Local(fresh(), nir.Type.Long)
+              val tagBit = nir.Val.Local(fresh(), nir.Type.Long)
+              val untagged = nir.Val.Local(fresh(), nir.Type.Bool)
+              val selfPtr = nir.Val.Local(fresh(), nir.Type.Ptr)
+              val selfRtti = nir.Val.Local(fresh(), nir.Type.Ptr)
+              val rttiOk = nir.Val.Local(fresh(), nir.Type.Bool)
+              val loaded = nir.Val.Local(fresh(), clsTy)
+
               Seq(
                 nir.Inst.Label(entry, Seq.empty),
                 nir.Inst.Let(slot.id, selectSlot, nir.Next.None),
                 nir.Inst.Let(
                   self.id,
+                  nir.Op.Load(clsTy, slot, Some(nir.MemoryOrder.Acquire)),
+                  nir.Next.None
+                ),
+                nir.Inst.Let(
+                  notNull.id,
+                  nir.Op.Comp(nir.Comp.Ine, nir.Rt.Object, self, nir.Val.Null),
+                  nir.Next.None
+                ),
+                nir.Inst.If(notNull, nir.Next(checkTag), nir.Next(slow)),
+                nir.Inst.Label(checkTag, Seq.empty),
+                nir.Inst.Let(
+                  asLong.id,
+                  nir.Op.Conv(nir.Conv.Ptrtoint, nir.Type.Long, self),
+                  nir.Next.None
+                ),
+                nir.Inst.Let(
+                  tagBit.id,
+                  nir.Op.Bin(nir.Bin.And, nir.Type.Long, asLong, nir.Val.Long(1L)),
+                  nir.Next.None
+                ),
+                nir.Inst.Let(
+                  untagged.id,
+                  nir.Op.Comp(nir.Comp.Ieq, nir.Type.Long, tagBit, nir.Val.Long(0L)),
+                  nir.Next.None
+                ),
+                nir.Inst.If(untagged, nir.Next(checkRtti), nir.Next(slow)),
+                nir.Inst.Label(checkRtti, Seq.empty),
+                nir.Inst.Let(
+                  selfPtr.id,
+                  nir.Op.Conv(nir.Conv.Bitcast, nir.Type.Ptr, self),
+                  nir.Next.None
+                ),
+                nir.Inst.Let(selfRtti.id, nir.Op.Load(nir.Type.Ptr, selfPtr), nir.Next.None),
+                nir.Inst.Let(
+                  rttiOk.id,
+                  nir.Op.Comp(nir.Comp.Ieq, nir.Type.Ptr, selfRtti, rtti),
+                  nir.Next.None
+                ),
+                nir.Inst.If(rttiOk, nir.Next(existing), nir.Next(slow)),
+                nir.Inst.Label(existing, Seq.empty),
+                nir.Inst.Ret(self),
+                nir.Inst.Label(slow, Seq.empty),
+                nir.Inst.Let(
+                  loaded.id,
                   nir.Op.Call(
                     LoadModuleSig,
                     LoadModule,
@@ -311,7 +423,7 @@ private[codegen] object Generate {
                   ),
                   nir.Next.None
                 ),
-                nir.Inst.Ret(self)
+                nir.Inst.Ret(loaded)
               )
             }
 
@@ -332,135 +444,6 @@ private[codegen] object Generate {
           }
         }
       }
-    }
-
-    def genModuleArray(): Unit =
-      buf +=
-        nir.Defn.Var(
-          nir.Attrs.None,
-          moduleArrayName,
-          meta.moduleArray.value.ty,
-          meta.moduleArray.value
-        )
-
-    def genModuleArraySize(): Unit =
-      buf +=
-        nir.Defn.Const(
-          nir.Attrs.None,
-          moduleArraySizeName,
-          nir.Type.Int,
-          nir.Val.Int(meta.moduleArray.size)
-        )
-
-    private def tpe2arrayId(tpe: String): Int = {
-      val clazz =
-        reachabilityAnalysis
-          .infos(nir.Global.Top(s"scala.scalanative.runtime.${tpe}Array"))
-          .asInstanceOf[Class]
-
-      meta.ids(clazz)
-    }
-
-    def genScanableTypesIds(): Unit = {
-      // Ids of array types that can contain pointers
-      for ((symbol, tpeName) <- Seq(
-            (objectArrayIdName, "Object"),
-            (blobArrayIdName, "Blob")
-          )) {
-        buf += nir.Defn.Const(
-          nir.Attrs.None,
-          symbol,
-          nir.Type.Int,
-          nir.Val.Int(tpe2arrayId(tpeName))
-        )
-      }
-      // Boxed pointer can conain erased reference to objects
-      val boxedPtrClass = reachabilityAnalysis.infos(nir.Rt.BoxedPtr.name).asInstanceOf[Class]
-      buf += nir.Defn.Const(
-        nir.Attrs.None,
-        boxedPtrIdName,
-        nir.Type.Int,
-        nir.Val.Int(meta.ids(boxedPtrClass))
-      )
-    }
-
-    def genWeakRefUtils(): Unit = {
-      def addToBuf(name: nir.Global.Member, value: Int) =
-        buf +=
-          nir.Defn.Const(
-            nir.Attrs.None,
-            name,
-            nir.Type.Int,
-            nir.Val.Int(value)
-          )
-
-      val WeakReferenceClass = nir.Global.Top("java.lang.ref.WeakReference")
-      val WeakReferenceGCReferent = WeakReferenceClass.member(
-        nir.Sig.Field("_gc_modified_referent")
-      )
-      def weakRefClsInfo = reachabilityAnalysis.infos
-        .get(WeakReferenceClass)
-        .collect { case cls: Class if cls.allocated => cls }
-      def weakRefReferentField =
-        reachabilityAnalysis.infos
-          .get(WeakReferenceGCReferent)
-          .collect { case field: Field => field }
-
-      val (weakRefIdsMin, weakRefIdsMax, modifiedFieldOffset) =
-        weakRefClsInfo
-          .zip(weakRefReferentField)
-          .headOption
-          .fold((-1, -1, -1)) {
-            case (weakRef, weakRefReferantField) =>
-              // if WeakReferences are being compiled and therefore supported
-              val layout = meta.layout(weakRef)
-              val gcModifiedFieldReferentIdx = layout
-                .index(weakRefReferantField)
-                .ensuring(
-                  _ > 0,
-                  "Runtime implementation error, no \"_gc_modified_referent\" field in java.lang.ref.WeakReference"
-                )
-              val gcModifiedFieldReferentOffset = layout.layout
-                .tys(gcModifiedFieldReferentIdx)
-                .offset
-
-              (
-                meta.ranges(weakRef).start,
-                meta.ranges(weakRef).end,
-                gcModifiedFieldReferentOffset.toInt
-              )
-          }
-      addToBuf(weakRefIdsMaxName, weakRefIdsMax)
-      addToBuf(weakRefIdsMinName, weakRefIdsMin)
-      addToBuf(weakRefFieldOffsetName, modifiedFieldOffset)
-    }
-
-    def genArrayIds(): Unit = {
-      val tpes = Seq(
-        "Boolean",
-        "Char",
-        "Byte",
-        "Short",
-        "Int",
-        "Long",
-        "Float",
-        "Double",
-        "Object",
-        "Blob"
-      )
-      val ids = tpes.map(tpe2arrayId).sorted
-
-      // all the arrays have a common superclass, therefore their ids are consecutive
-      val min = ids.head
-      val max = ids.last
-      if (ids != (min to max)) {
-        throw new Exception(
-          s"Ids for all known arrays ($tpes) are not consecutive!"
-        )
-      }
-
-      buf += nir.Defn.Const(nir.Attrs.None, arrayIdsMinName, nir.Type.Int, nir.Val.Int(min))
-      buf += nir.Defn.Const(nir.Attrs.None, arrayIdsMaxName, nir.Type.Int, nir.Val.Int(max))
     }
 
     private def validateMainEntry(entry: nir.Global.Top): Unit = {
@@ -490,15 +473,18 @@ private[codegen] object Generate {
       nir.Sig.Method("init", Seq(nir.Type.Int, nir.Type.Ptr, nir.Type.Array(nir.Rt.String)))
     )
     val RuntimeInit = nir.Val.Global(RuntimeInitName, nir.Type.Ptr)
+    val RuntimeInitLibrarySig = nir.Type.Function(Seq(Runtime), nir.Type.Unit)
+    val RuntimeInitLibraryName = Runtime.name.member(nir.Sig.Method("initLibrary", Seq(nir.Type.Unit)))
+    val RuntimeInitLibrary = nir.Val.Global(RuntimeInitLibraryName, nir.Type.Ptr)
     val RuntimeOnShutdownSig = nir.Type.Function(Seq(Runtime), nir.Type.Unit)
     val RuntimeOnShutdownName = Runtime.name
       .member(nir.Sig.Method("onShutdown", Seq(nir.Type.Unit)))
     val RuntimeOnShutdown = nir.Val.Global(RuntimeOnShutdownName, nir.Type.Ptr)
 
-    val LibraryInitName = extern("ScalaNativeInit")
+    val LibraryInitName = Extern("ScalaNativeInit")
     val LibraryInitSig = nir.Type.Function(Seq.empty, nir.Type.Int)
 
-    val MainName = extern("main")
+    val MainName = Extern("main")
     val MainSig = nir.Type.Function(Seq(nir.Type.Int, nir.Type.Ptr), nir.Type.Int)
 
     val JavaThread = nir.Global.Top("java.lang.Thread")
@@ -527,24 +513,21 @@ private[codegen] object Generate {
     )
 
     val InitSig = nir.Type.Function(Seq.empty, nir.Type.Unit)
-    val InitDecl = nir.Defn.Declare(nir.Attrs.None, extern("scalanative_GC_init"), InitSig)
+    val InitDecl = nir.Defn.Declare(nir.Attrs.None, Extern("scalanative_GC_init"), InitSig)
     val Init = nir.Val.Global(InitDecl.name, nir.Type.Ptr)
 
-    val moduleArrayName = extern("__modules")
-    val moduleArraySizeName = extern("__modules_size")
-    val objectArrayIdName = extern("__object_array_id")
-    val blobArrayIdName = extern("__blob_array_id")
-    val boxedPtrIdName = extern("__boxed_ptr_id")
-    val weakRefIdsMaxName = extern("__weak_ref_ids_max")
-    val weakRefIdsMinName = extern("__weak_ref_ids_min")
-    val weakRefFieldOffsetName = extern("__weak_ref_field_offset")
-    val registryOffsetName = extern("__weak_ref_registry_module_offset")
-    val registryFieldOffsetName = extern("__weak_ref_registry_field_offset")
-    val arrayIdsMinName = extern("__array_ids_min")
-    val arrayIdsMaxName = extern("__array_ids_max")
+    val RegisterStaticRootsDecl =
+      nir.Defn.Declare(nir.Attrs.None, Extern("scalanative_register_static_roots"), InitSig)
+    val RegisterStaticRoots = nir.Val.Global(RegisterStaticRootsDecl.name, nir.Type.Ptr)
 
-    private def extern(id: String): nir.Global.Member =
-      nir.Global.Member(nir.Global.Top("__"), nir.Sig.Extern(id))
+    val RegisterReflectiveProxiesSig = nir.Type.Function(Seq(nir.Type.Ptr), nir.Type.Unit)
+    val RegisterReflectiveProxiesDecl = nir.Defn.Declare(
+      nir.Attrs.None,
+      Extern("scalanative_register_reflective_proxies"),
+      RegisterReflectiveProxiesSig
+    )
+    val RegisterReflectiveProxies = nir.Val.Global(RegisterReflectiveProxiesDecl.name, nir.Type.Ptr)
+
   }
 
   def depends(implicit platform: PlatformInfo): Seq[nir.Global] = {
@@ -552,12 +535,15 @@ private[codegen] object Generate {
       ObjectArray.name,
       Runtime.name,
       RuntimeInit.name,
+      RuntimeInitLibrary.name,
       RuntimeOnShutdown.name,
       RuntimeExecuteUEH,
       JavaThread,
       JavaThreadCurrentThread,
       JavaThreadGetUEH,
-      JavaThreadUEH
+      JavaThreadUEH,
+      AdoptThreadName,
+      ReleaseThreadName
     )
   }
 }

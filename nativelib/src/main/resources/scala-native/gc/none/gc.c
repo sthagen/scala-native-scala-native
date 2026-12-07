@@ -11,15 +11,17 @@
 #include <stdio.h>
 #include "shared/MemoryMap.h"
 #include "shared/MemoryInfo.h"
+#include "shared/GCConfig.h"
 #include "shared/Parsing.h"
 #include "shared/ThreadUtil.h"
 #include "shared/ScalaNativeGC.h"
+#include "externalThreadGC.h"
 #include "shared/Log.h"
 #include <assert.h>
 #include <stdatomic.h>
 
 // Dummy GC that maps chunks of memory and allocates but never frees.
-#define DEFAULT_CHUNK_SIZE "64M"
+#define DEFAULT_CHUNK_SIZE ((size_t)64 * 1024 * 1024)
 
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
@@ -29,6 +31,9 @@
 
 SN_ThreadLocal void *current = 0;
 SN_ThreadLocal void *end = 0;
+static SN_ThreadLocal bool externalRegistered;
+static SN_ThreadLocal GC_MutatorThreadState executionState =
+    GC_MutatorThreadState_Managed;
 
 #define EMERGENCY_BLOCK_SIZE (32 * 1024)
 
@@ -41,8 +46,19 @@ static size_t DEFAULT_CHUNK;
 static size_t PREALLOC_CHUNK;
 static size_t CHUNK;
 static size_t TO_NORMAL_MMAP = 1L;
-static size_t DO_PREALLOC = 0L;     // No Preallocation.
-static size_t TOTAL_ALLOCATED = 0L; // Track total allocated memory
+static size_t DO_PREALLOC = 0L; // No Preallocation.
+// Track total allocated memory
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+static atomic_size_t TOTAL_ALLOCATED = 0L;
+#define COUNT_ALLOCATED(size)                                                  \
+    atomic_fetch_add_explicit(&TOTAL_ALLOCATED, size, memory_order_relaxed)
+#else
+static size_t TOTAL_ALLOCATED = 0L;
+#define COUNT_ALLOCATED(size) (TOTAL_ALLOCATED += (size))
+#endif
+#ifndef GC_ASAN
+static atomic_size_t TOTAL_MAPPED = 0L; // Memory of the chunks mapped so far
+#endif
 static void *emergencyBlock;
 static void *emergencyEnd;
 static atomic_bool emergencyBlockClaimed = false;
@@ -81,14 +97,35 @@ static void throwOutOfMemory() {
 }
 
 size_t scalanative_GC_get_init_heapsize() {
-    return Parse_Env_Or_Default("GC_INITIAL_HEAP_SIZE", 0L);
+    return Parse_Env_Or_Default("GC_INITIAL_HEAP_SIZE",
+                                GC_CONFIG_INITIAL_HEAP_SIZE_OR(0L));
 }
 
 size_t scalanative_GC_get_max_heapsize() {
-    return Parse_Env_Or_Default("GC_MAXIMUM_HEAP_SIZE", getMemorySize());
+    return Parse_Env_Or_Default("GC_MAXIMUM_HEAP_SIZE",
+                                GC_CONFIG_MAX_HEAP_SIZE_OR(getMemorySize()));
 }
 
 size_t scalanative_GC_get_used_heapsize() { return TOTAL_ALLOCATED; }
+
+size_t scalanative_GC_get_total_heapsize() {
+#ifdef GC_ASAN
+    // Every object is its own allocation, there is no free memory
+    return TOTAL_ALLOCATED;
+#else
+    return atomic_load(&TOTAL_MAPPED);
+#endif
+}
+
+// Includes the unused ends of the chunks threads have moved on from
+size_t scalanative_GC_get_free_heapsize() {
+    size_t total = scalanative_GC_get_total_heapsize();
+    size_t used = TOTAL_ALLOCATED;
+    return used < total ? total - used : 0;
+}
+
+// The heap grows by mapping new chunks for as long as the system allows it
+size_t scalanative_GC_get_heap_limit() { return SIZE_MAX; }
 
 size_t scalanative_GC_stats_collection_total() { return -1L; }
 
@@ -104,17 +141,20 @@ void Prealloc_Or_Default() {
         // Every starting thread would want to allocate chunk of memory.
         // We want to limit their size to prevent OOM errors.
         DEFAULT_CHUNK =
-            Choose_IF(Parse_Env_Or_Default_String("GC_THREAD_HEAP_BLOCK_SIZE",
-                                                  DEFAULT_CHUNK_SIZE),
+            Choose_IF(Parse_Env_Or_Default(
+                          "GC_THREAD_HEAP_BLOCK_SIZE",
+                          (size_t)SCALANATIVE_GC_CONFIG_THREAD_HEAP_BLOCK_SIZE),
                       Less_OR_Equal, memorySize);
         // Preallocation not support in multithreading mode
 #else
         DEFAULT_CHUNK =
-            Choose_IF(Parse_Env_Or_Default_String("GC_MAXIMUM_HEAP_SIZE",
-                                                  DEFAULT_CHUNK_SIZE),
+            Choose_IF(Parse_Env_Or_Default(
+                          "GC_MAXIMUM_HEAP_SIZE",
+                          GC_CONFIG_MAX_HEAP_SIZE_OR(DEFAULT_CHUNK_SIZE)),
                       Less_OR_Equal, memorySize);
         PREALLOC_CHUNK = // Preallocation
-            Choose_IF(Parse_Env_Or_Default("GC_INITIAL_HEAP_SIZE", 0L),
+            Choose_IF(Parse_Env_Or_Default("GC_INITIAL_HEAP_SIZE",
+                                           GC_CONFIG_INITIAL_HEAP_SIZE_OR(0L)),
                       Less_OR_Equal, DEFAULT_CHUNK);
 #endif
 
@@ -149,6 +189,7 @@ static bool allocateChunk() {
         return false;
     };
 #endif // _WIN32
+    atomic_fetch_add(&TOTAL_MAPPED, CHUNK);
 #endif // GC_ASAN
     return true;
 }
@@ -157,6 +198,7 @@ void scalanative_GC_init() {
     GC_Log_Init();
     if (!initEmergencyBlock() || !allocateChunk())
         exitWithOutOfMemory();
+    externalRegistered = true;
 }
 
 void *scalanative_GC_alloc(Rtti *info, size_t size) {
@@ -166,7 +208,7 @@ void *scalanative_GC_alloc(Rtti *info, size_t size) {
         Object *alloc = (Object *)current;
         alloc->rtti = info;
         current += size;
-        TOTAL_ALLOCATED += size;
+        COUNT_ALLOCATED(size);
         return alloc;
     } else {
         if (end == emergencyEnd)
@@ -180,7 +222,7 @@ void *scalanative_GC_alloc(Rtti *info, size_t size) {
     if (alloc == NULL)
         throwOutOfMemory();
     alloc->rtti = info;
-    TOTAL_ALLOCATED += size;
+    COUNT_ALLOCATED(size);
     return alloc;
 #endif
 }
@@ -223,8 +265,56 @@ int scalanative_GC_pthread_create(pthread_t *thread, pthread_attr_t *attr,
 #endif
 
 // ScalaNativeGC interface stubs. None GC does not need STW
-void scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState unused) {}
+void scalanative_GC_set_mutator_thread_state(GC_MutatorThreadState state) {
+    executionState = state;
+}
+bool scalanative_externalGC_isRegistered(void) {
+    return externalRegistered || scalanative_currentNativeThread() != NULL;
+}
+bool scalanative_externalGC_register(void) {
+    externalRegistered = true;
+    executionState = GC_MutatorThreadState_Unmanaged;
+    return true;
+}
+bool scalanative_externalGC_rebind(void) { return true; }
+void *scalanative_externalGC_saveContext(ThreadInfo *info) {
+    (void)info;
+    return (void *)(uintptr_t)1;
+}
+bool scalanative_externalGC_restoreContext(void *context) {
+    (void)context;
+    externalRegistered = true;
+    executionState = GC_MutatorThreadState_Unmanaged;
+    return true;
+}
+void scalanative_externalGC_unregister(void) {
+#ifdef SCALANATIVE_MULTITHREADING_ENABLED
+    externalRegistered = false;
+#endif
+}
+void scalanative_externalGC_returnToHost(void) {}
+void scalanative_externalGC_admit(void) {
+    executionState = GC_MutatorThreadState_Managed;
+}
+GC_MutatorThreadState scalanative_externalGC_state(void) {
+    return executionState;
+}
+bool scalanative_externalGC_addRoots(void *low, void *high) {
+    /* Objects are never reclaimed by this collector. */
+    (void)low;
+    (void)high;
+    return true;
+}
 void scalanative_GC_yield() {}
 void scalanative_GC_add_roots(void *addr_low, void *addr_high) {}
 void scalanative_GC_remove_roots(void *addr_low, void *addr_high) {}
+
+// shared/GCHooks.h: nothing is ever collected, so nothing is traced.
+void **scalanative_GC_trace_owned(void *owner, void *ownerTracer,
+                                  void *anchorTracer) {
+    (void)owner;
+    (void)ownerTracer;
+    (void)anchorTracer;
+    return NULL;
+}
 #endif

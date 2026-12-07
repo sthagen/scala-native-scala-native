@@ -20,7 +20,9 @@ import org.scalanative.testsuite.utils.AssertThrows.assertThrows
 import org.scalanative.testsuite.utils.Platform
 import org.scalanative.testsuite.utils.Platform.isWindows
 
-import scala.scalanative.junit.utils.AssumesHelper.assumeNotJVMCompliant
+import scala.scalanative.junit.utils.AssumesHelper.{
+  assumeNotJVMCompliant, assumeSupportsSubprocesses
+}
 import scala.scalanative.junit.utils.CollectionConverters._
 
 /* See also FilesCopyTest.scala. It provides additional Tests for
@@ -32,9 +34,9 @@ class FilesTest {
   import FilesTest._
 
   def assumeShouldTestSymlinks(): Unit = {
-    assumeFalse(
-      "Do not test symlinks on windows, admin privilege needed",
-      isWindows
+    assumeTrue(
+      "Symbolic link creation requires admin privileges or Developer Mode on Windows",
+      Platform.canCreateSymbolicLinks
     )
   }
 
@@ -359,6 +361,8 @@ class FilesTest {
   }
 
   @Test def filesCreateSymbolicLinkCanCreateSymbolicLinks(): Unit = {
+    assumeShouldTestSymlinks()
+
     withTemporaryDirectory { dirFile =>
       val dir = dirFile.toPath()
       val link = dir.resolve("link")
@@ -369,6 +373,8 @@ class FilesTest {
   }
 
   @Test def filesCreateSymbolicLinkThrowsIfTheLinkAlreadyExists(): Unit = {
+    assumeShouldTestSymlinks()
+
     withTemporaryDirectory { dirFile =>
       val dir = dirFile.toPath
       val link = dir.resolve("link")
@@ -426,6 +432,34 @@ class FilesTest {
       assertTrue(Files.isDirectory(dirLink))
       assertFalse(Files.isDirectory(dirLink, LinkOption.NOFOLLOW_LINKS))
       assertFalse(Files.isRegularFile(dirLink))
+    }
+  }
+
+  @Test def filesTypeProbesFollowRelativeDirectorySymbolicLinks(): Unit = {
+    assumeShouldTestSymlinks()
+
+    withTemporaryDirectory { dirFile =>
+      val dir = dirFile.toPath
+      val target = Files.createDirectory(dir.resolve("target"))
+      val child = Files.createFile(target.resolve("child"))
+      val link = Files.createSymbolicLink(
+        dir.resolve("link"),
+        Paths.get("target")
+      )
+      val chained = Files.createSymbolicLink(dir.resolve("chained"), link)
+
+      assertTrue(Files.exists(link))
+      assertTrue(Files.isDirectory(link))
+      assertFalse(Files.isDirectory(link, LinkOption.NOFOLLOW_LINKS))
+      assertTrue(Files.isSymbolicLink(chained))
+      assertTrue(Files.isDirectory(chained))
+      assertTrue(Files.exists(chained.resolve(child.getFileName)))
+      assertEquals(Paths.get("target"), Files.readSymbolicLink(link))
+      assertEquals(link, Files.readSymbolicLink(chained))
+      assertEquals(
+        Files.getAttribute(target, "fileKey"),
+        Files.getAttribute(chained, "fileKey")
+      )
     }
   }
 
@@ -602,6 +636,56 @@ class FilesTest {
 
       Files.createLink(link, file)
       assertTrue("exists(link)", Files.exists(link))
+    }
+  }
+
+  @Test def filesFileKeyIdentifiesUnderlyingFile(): Unit = {
+    assumeFalse(
+      "The JVM reports null fileKeys on Windows",
+      isWindows && Platform.executingInJVM
+    )
+
+    withTemporaryDirectory { dirFile =>
+      val dir = dirFile.toPath()
+      val file = Files.createFile(dir.resolve("file"))
+      val other = Files.createFile(dir.resolve("other"))
+      val link = Files.createLink(dir.resolve("link"), file)
+
+      def key(p: Path): Object = {
+        val k = Files.readAttributes(p, classOf[BasicFileAttributes]).fileKey()
+        assertNotNull(s"fileKey($p)", k)
+        k
+      }
+
+      val fileKey = key(file)
+      assertEquals("same path", fileKey, key(file))
+      assertEquals(
+        "same path, hashCode",
+        fileKey.hashCode(),
+        key(file).hashCode()
+      )
+      assertEquals(
+        "alternative path",
+        fileKey,
+        key(dir.resolve(".").resolve("file"))
+      )
+      assertEquals("absolute path", fileKey, key(file.toAbsolutePath()))
+      assertEquals("hard link", fileKey, key(link))
+      assertEquals(
+        "hard link, hashCode",
+        fileKey.hashCode(),
+        key(link).hashCode()
+      )
+      assertEquals(
+        "fileKey attribute",
+        fileKey,
+        Files.getAttribute(link, "fileKey")
+      )
+
+      assertNotEquals("different file", fileKey, key(other))
+      assertNotEquals("directory", fileKey, key(dir))
+      assertNotEquals("null", fileKey, null)
+      assertNotNull("toString", fileKey.toString())
     }
   }
 
@@ -1089,6 +1173,73 @@ class FilesTest {
     }
   }
 
+  // Issue #3898
+  @Test def filesListIsLazyOverLargeDirectory(): Unit = {
+    withTemporaryDirectory { dirFile =>
+      val dir = dirFile.toPath()
+      val nFiles = 300
+      for (j <- 0 until nFiles)
+        Files.createFile(dir.resolve(f"file$j%03d"))
+
+      val partial = Files.list(dir)
+      try assertEquals("limit", 5L, partial.limit(5).count())
+      finally partial.close()
+
+      val names = new java.util.HashSet[String]()
+      val all = Files.list(dir)
+      try all.forEach(p => names.add(p.getFileName().toString()))
+      finally all.close()
+
+      assertEquals("count", nFiles, names.size())
+      for (j <- 0 until nFiles)
+        assertTrue(s"file$j", names.contains(f"file$j%03d"))
+    }
+  }
+
+  // Issue #3898
+  @Test def filesListCloseReleasesDirectory(): Unit = {
+    withTemporaryDirectory { dirFile =>
+      val dir = dirFile.toPath().resolve("listed")
+
+      def populate(): Unit = {
+        Files.createDirectory(dir)
+        for (j <- 1 to 3) Files.createFile(dir.resolve(s"file$j"))
+      }
+
+      def deleteAll(): Unit = {
+        for (j <- 1 to 3) Files.delete(dir.resolve(s"file$j"))
+        Files.delete(dir)
+        assertFalse("dir deleted", Files.exists(dir))
+      }
+
+      // Closed before the first element is read.
+      populate()
+      Files.list(dir).close()
+      deleteAll()
+
+      // Closed while partially consumed; close is idempotent.
+      populate()
+      val stream = Files.list(dir)
+      val it = stream.iterator()
+      assertTrue("hasNext", it.hasNext())
+      assertNotNull("next", it.next())
+      stream.close()
+      stream.close()
+      deleteAll()
+
+      // Fully consumed, then closed.
+      populate()
+      val stream2 = Files.list(dir)
+      try assertEquals("count", 3L, stream2.count())
+      finally stream2.close()
+      deleteAll()
+
+      // The directory name can be reused.
+      populate()
+      deleteAll()
+    }
+  }
+
   @Test def filesReadSymbolicLinkCanReadValidSymbolicLink(): Unit = {
     assumeShouldTestSymlinks()
 
@@ -1106,7 +1257,6 @@ class FilesTest {
   }
 
   @Test def filesReadSymbolicLinkCanReadBrokenSymbolicLink(): Unit = {
-    // Does fail on Windows. Cannot open broken link
     assumeShouldTestSymlinks()
 
     withTemporaryDirectory { dirFile =>
@@ -1118,6 +1268,34 @@ class FilesTest {
       assertFalse("a1", Files.exists(file))
       assertTrue("a2", Files.exists(brokenLink, LinkOption.NOFOLLOW_LINKS))
       assertEquals("a3", file, Files.readSymbolicLink(brokenLink))
+    }
+  }
+
+  @Test def filesReadSymbolicLinkReadsATargetLongerThanAFileName(): Unit = {
+    assumeShouldTestSymlinks()
+
+    withTemporaryDirectory { dirFile =>
+      val dir = dirFile.toPath()
+      val target = (1 to 5).foldLeft(dir)((p, i) => p.resolve(s"${"t" * 60}$i"))
+      val link = Files.createSymbolicLink(dir.resolve("link"), target)
+
+      assertTrue("a1", target.toString.length > 300)
+      assertEquals("a2", target, Files.readSymbolicLink(link))
+    }
+  }
+
+  @Test def filesToRealPathResolvesAPathLongerThanAFileName(): Unit = {
+    assumeShouldTestSymlinks()
+
+    withTemporaryDirectory { dirFile =>
+      val dir = dirFile.toPath().toRealPath()
+      val deep = (1 to 5).foldLeft(dir)((p, i) => p.resolve(s"${"d" * 60}$i"))
+      Files.createDirectories(deep)
+      val link = Files.createSymbolicLink(dir.resolve("link"), deep)
+
+      assertTrue("a1", deep.toString.length > 300)
+      assertEquals("a2", deep, link.toRealPath())
+      assertEquals("a3", deep.toString, link.toFile().getCanonicalPath())
     }
   }
 
@@ -1278,10 +1456,10 @@ class FilesTest {
       Files.createDirectory(d0)
       Files.createFile(f0)
       Files.createFile(f1)
-      Files.createSymbolicLink(link, d1)
-
       Files.createDirectory(d1)
       Files.createFile(f2)
+      // Windows chooses file or directory symlink semantics at creation time.
+      Files.createSymbolicLink(link, d1)
 
       assertTrue("a1", Files.exists(d0) && Files.isDirectory(d0))
       assertTrue("a2", Files.exists(f0) && Files.isRegularFile(f0))
@@ -2118,11 +2296,8 @@ class FilesTest {
       assertFalse("a10", f0isSym)
       assertFalse("a11", f0isOth)
 
-      /* See Issue #3909
-       * fileKey seems to always be null on Windows, even though
-       * there is code which appears to return a useful dosFileKey.
-       */
-      if (!isWindows) {
+      // The JVM reports null fileKeys on Windows.
+      if (!(isWindows && Platform.executingInJVM)) {
         /* This fileKey section must change if/when SN ever implements a
          * FileSystem which returns null fileKeys.
          */
@@ -2153,6 +2328,8 @@ class FilesTest {
   }
 
   @Test def filesGetAttributeObeysGivenLinkOption(): Unit = {
+    assumeShouldTestSymlinks()
+
     withTemporaryDirectory { dirFile =>
       val dir = dirFile.toPath()
       val f0 = dir.resolve("f0")
@@ -2513,6 +2690,79 @@ class FilesTest {
       assertEquals("bytes(0)", 1, bytes(0))
       assertEquals("bytes(1)", 2, bytes(1))
       assertEquals("bytes(2)", 3, bytes(2))
+    }
+  }
+
+  private def readAllBytesViaStream(path: Path): Array[Byte] = {
+    val in = Files.newInputStream(path)
+    try {
+      val out = new ByteArrayOutputStream()
+      val buf = new Array[Byte](1024)
+      var n = in.read(buf)
+      while (n != -1) {
+        out.write(buf, 0, n)
+        n = in.read(buf)
+      }
+      out.toByteArray()
+    } finally in.close()
+  }
+
+  // Issue #5238: size reported as 0, but the file has content.
+  @Test def filesReadAllBytesFifoWithZeroReportedSize(): Unit = {
+    assumeFalse("FIFO not available on Windows", isWindows)
+    assumeSupportsSubprocesses() // mkfifo
+    withTemporaryDirectory { dirFile =>
+      val fifo = dirFile.toPath().resolve("fifo")
+      val mkfifo = new ProcessBuilder("mkfifo", fifo.toString()).start()
+      assertEquals("mkfifo exit code", 0, mkfifo.waitFor())
+      assertEquals("Files.size(fifo)", 0L, Files.size(fifo))
+
+      val expected = ("0123456789" * 1000).getBytes(StandardCharsets.UTF_8)
+      // Blocks on opening the FIFO until we open it for reading.
+      val writer = new ProcessBuilder(
+        "sh",
+        "-c",
+        s"""printf '%s' "$$1" > "$$2"""",
+        "sh",
+        new String(expected, StandardCharsets.UTF_8),
+        fifo.toString()
+      ).start()
+      try {
+        val bytes = Files.readAllBytes(fifo)
+        assertArrayEquals("content", expected, bytes)
+        assertTrue(
+          "writer finished",
+          writer.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)
+        )
+        assertEquals("writer exit code", 0, writer.exitValue())
+      } finally writer.destroyForcibly()
+    }
+  }
+
+  // Issue #5238: /proc files report size 0.
+  @Test def filesReadAllBytesProcFile(): Unit = {
+    val path = Paths.get("/proc/self/cmdline")
+    assumeTrue("/proc not available", Files.exists(path))
+    val bytes = Files.readAllBytes(path)
+    assertTrue("bytes read from /proc/self/cmdline", bytes.length > 0)
+  }
+
+  // Issue #5238: /sys files report size 4096 but hold less.
+  @Test def filesReadAllBytesSysFile(): Unit = {
+    val path = Paths.get("/sys/class/net/lo/address")
+    assumeTrue("/sys not available", Files.exists(path))
+    assumeTrue("size != 4096", Files.size(path) == 4096L)
+    val expected = readAllBytesViaStream(path)
+    assertTrue("content not empty", expected.length > 0)
+    assertArrayEquals("content", expected, Files.readAllBytes(path))
+  }
+
+  @Test def filesReadAllBytesLargerThanInternalBuffers(): Unit = {
+    withTemporaryDirectory { dirFile =>
+      val f0 = dirFile.toPath().resolve("f0")
+      val expected = Array.tabulate[Byte](100003)(i => (i * 31).toByte)
+      Files.write(f0, expected)
+      assertArrayEquals("content", expected, Files.readAllBytes(f0))
     }
   }
 

@@ -7,19 +7,25 @@ import java.util.concurrent.TimeUnit
 import scala.io.Source
 
 import org.junit.Assert._
-import org.junit.Test
+import org.junit.{BeforeClass, Test}
 
+import scala.scalanative.junit.utils.AssumesHelper._
 import scala.scalanative.meta.LinktimeInfo.isWindows
 import scala.scalanative.posix.{fcntl, unistd}
 import scala.scalanative.unsafe._
 import scala.scalanative.unsigned._
+
+object ProcessInheritTest {
+  @BeforeClass
+  def checkRuntime(): Unit = assumeSupportsSubprocesses()
+}
 
 class ProcessInheritTest {
   import ProcessUtils._
 
   @Test def inherit(): Unit = {
     def unixImpl() = {
-      val f = Files.createTempFile("/tmp", "out")
+      val f = Files.createTempFile("tmp", "out")
       val flags = fcntl.O_RDWR | fcntl.O_TRUNC | fcntl.O_CREAT
       val fd = Zone.acquire { implicit z =>
         fcntl.open(toCString(f.toAbsolutePath.toString), flags, 0.toUInt)

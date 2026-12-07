@@ -6,7 +6,7 @@ import java.nio.file.{Files, Path, Paths, StandardCopyOption}
 
 import scala.concurrent._
 import scala.sys.process._
-import scala.util.{Failure, Success}
+import scala.util.{Failure, Success, Try}
 
 import scala.scalanative.build.IO.RichPath
 import scala.scalanative.linker.ReachabilityAnalysis
@@ -43,13 +43,22 @@ private[scalanative] object LLVM {
    *    The output of the reachability analysis.
    *  @param path
    *    The directory path containing native files to compile.
+   *  @param configChanged
+   *    Whether `config` changed since `path` was last compiled, forcing a
+   *    recompilation. Determined by the caller, as only it knows what to
+   *    compare `config` against (e.g. native libraries compile with per-library
+   *    options that the user config hash does not cover).
+   *  @param fileOptions
+   *    Extra options for this file, appended last.
    *  @return
    *    The paths of the `.o` files.
    */
   def compile(
       config: Config,
       analysis: ReachabilityAnalysis.Result,
-      path: Path
+      path: Path,
+      configChanged: Boolean,
+      fileOptions: Seq[String]
   )(implicit
       ec: ExecutionContext
   ): Future[Path] = {
@@ -60,11 +69,16 @@ private[scalanative] object LLVM {
     val outpath = inpath + oExt
     val objPath = Paths.get(outpath)
     // compile if out of date or no object file
-    if (needsCompiling(path, objPath)) compileFile(path, objPath)
+    if (needsCompiling(path, objPath, configChanged))
+      compileFile(path, objPath, fileOptions)
     else Future.successful(objPath)
   }
 
-  private def compileFile(srcPath: Path, objPath: Path)(implicit
+  private def compileFile(
+      srcPath: Path,
+      objPath: Path,
+      fileOptions: Seq[String]
+  )(implicit
       config: Config,
       analysis: ReachabilityAnalysis.Result,
       ec: ExecutionContext
@@ -79,10 +93,16 @@ private[scalanative] object LLVM {
     val langOptions = {
       if (isLl) llvmIrFeatures
       else if (isCpp) cppOptions(analysis)
-      else cOptions(analysis)
+      else cOptions
     }
     val platformFlags = {
       if (config.targetsMsys) msysExtras
+      else if (config.targetsApple && config.targetsAarch64 && isLl)
+        Discover.features
+          .compactUnwindNonCanonical(config.compilerConfig)
+          .requiredFlag
+          .toSeq
+          .flatMap(Seq("-Xclang", _))
       else Nil
     }
 
@@ -99,27 +119,21 @@ private[scalanative] object LLVM {
         config.compilerConfig.targetTriple.map(_ => s"-Wno-override-module")
       multithreadingEnabled ++ usingCppExceptions ++ allowTargetOverrrides
     }
-    // Always generate debug metadata on Windows, it's required for stack traces to work
-    val debugFlags =
-      if (config.targetsWindows) List("-g")
-      else if (config.compilerConfig.sourceLevelDebuggingConfig.enabled) {
-        // newer LLVM uses DWARFv5 by default on Linux. We support only DWARFv4 for now
-        List("-gdwarf-4")
-      } else Nil
+    val debugFlags = sourceLevelDebugFlags
 
     val flags: Seq[String] =
-      buildTargetCompileOpts ++ flto ++ sanitizer ++ target ++
-        langOptions ++ platformFlags ++ debugFlags ++
+      buildTargetCompileOpts ++ flto(Some(inpath)) ++ sanitizer ++
+        target ++ langOptions ++ platformFlags ++ debugFlags ++
         configFlags ++ Seq("-fvisibility=hidden", opt) ++
         Seq("-fomit-frame-pointer") ++
-        config.compileOptions
+        config.compileOptions ++ fileOptions
     val compilec: Seq[String] =
       Seq(compiler, "-c", inpath, "-o", outpath) ++ flags
 
     // compile
     config.logger.running(compilec)
     val result = Process(compilec, workDir.toFile) !
-      Logger.toProcessLogger(config.logger)
+      Logger.toCompilerProcessLogger(config.logger)
     if (result != 0) {
       throw new BuildException(s"Failed to compile ${inpath}")
     }
@@ -146,6 +160,7 @@ private[scalanative] object LLVM {
       objectsPaths: Seq[Path]
   ): Path = {
     implicit val _config: Config = config
+    implicit val _analysis: ReachabilityAnalysis.Result = analysis
     val buildPath = config.buildPath
 
     // don't link if no changes
@@ -155,12 +170,12 @@ private[scalanative] object LLVM {
 
     val command = config.compilerConfig.buildTarget match {
       case BuildTarget.Application | BuildTarget.LibraryDynamic =>
-        prepareLinkCommand(objectsPaths, analysis)
+        prepareLinkCommand(objectsPaths)
       case BuildTarget.LibraryStatic =>
         prepareArchiveCommand(objectsPaths)
     }
     // link
-    val result = command ! Logger.toProcessLogger(config.logger)
+    val result = command ! Logger.toCompilerProcessLogger(config.logger)
     if (result != 0) {
       throw new BuildException(s"Failed to link ${buildPath}")
     }
@@ -174,7 +189,7 @@ private[scalanative] object LLVM {
   def dsymutil(config: Config, path: Path): Unit =
     Discover.tryDiscover("dsymutil", "LLVM_BIN").flatMap { dsymutil =>
       val proc = Process(Seq(dsymutil.abs, path.abs), config.workDir.toFile())
-      val result = proc ! Logger.toProcessLogger(config.logger)
+      val result = proc ! Logger.toCompilerProcessLogger(config.logger)
       if (result != 0) {
         Failure(
           new BuildException(
@@ -217,21 +232,23 @@ private[scalanative] object LLVM {
   }
 
   private def prepareLinkCommand(
-      objectsPaths: Seq[Path],
-      analysis: ReachabilityAnalysis.Result
-  )(implicit config: Config) = {
+      objectsPaths: Seq[Path]
+  )(implicit config: Config, analysis: ReachabilityAnalysis.Result) = {
     val workDir = config.workDir
     val links = {
       val srclinks = analysis.links.map(_.name)
-      val gclinks = config.gc.links
+      // FreeBSD packages the thread-enabled Boehm collector separately.
+      val gclinks =
+        if (config.gc == GC.boehm && config.targetsFreeBSD) Seq("gc-threaded")
+        else config.gc.links
       // We need extra linking dependencies for:
       // * libdl for our vendored libunwind implementation.
       // * libpthread for process APIs and parallel garbage collection.
-      // * Dbghelp for windows implementation of unwind libunwind API
+      // * dbghelp for Windows symbol/line lookup (embedded DWARF is primary when it matches)
       val platformsLinks =
         if (config.targetsWindows) Seq("dbghelp")
-        else if (config.targetsOpenBSD || config.targetsNetBSD)
-          Seq("pthread")
+        else if (config.targetsOpenBSD) Seq("pthread")
+        else if (config.targetsNetBSD) Seq("pthread", "m")
         else Seq("pthread", "dl", "m")
       platformsLinks ++ srclinks ++ gclinks
     }.distinct
@@ -244,32 +261,19 @@ private[scalanative] object LLVM {
     // in a separate library there, so we use it only in other UNIX targets
     // (also Windows on msys and cgwin)
     val asNeededLinkerFlags =
-      if (config.targetsWindows || config.targetsMac) Nil
+      if (config.targetsWindows || config.targetsApple) Nil
       else List("-Wl,--as-needed")
     val linkopts =
       asNeededLinkerFlags ++ config.linkingOptions ++ links.map("-l" + _)
 
-    val debugFlags =
-      if (config.targetsWindows) List("-g")
-      else if (config.compilerConfig.sourceLevelDebuggingConfig.enabled) {
-        List(
-          // newer LLVM uses DWARFv5 by default on Linux. We support only DWARF 4 for now
-          "-gdwarf-4"
-        )
-      } else Nil
+    val debugFlags = sourceLevelDebugFlags
 
     val platformFlags =
       if (!config.targetsWindows) Nil
       else {
         // https://github.com/scala-native/scala-native/issues/2372
-        // When using LTO make sure to use lld linker instead of default one
-        // LLD might find some duplicated symbols defined in both C and C++,
-        // runtime libraries (libUCRT, libCPMT), we ignore these warnings.
-        val ltoSupport = config.compilerConfig.lto match {
-          case LTO.None => Nil
-          case _        => Seq("-fuse-ld=lld", "-Wl,/force:multiple")
-        }
-        ltoSupport
+        // Clang 22+ defaults to lld-link; allow duplicate UCRT/CPMT symbols.
+        Seq("-fuse-ld=lld", "-Wl,/force:multiple")
       }
 
     // This is to ensure that the load path of the resulting dynamic library
@@ -280,8 +284,8 @@ private[scalanative] object LLVM {
       if (config.compilerConfig.buildTarget == BuildTarget.LibraryDynamic)
         if (config.targetsLinux)
           List(s"-Wl,-soname,${config.artifactName}")
-        else if (config.targetsMac)
-          List(s"-Wl,-install_name,${config.artifactName}")
+        else if (config.targetsApple)
+          List(s"-Wl,-install_name,@rpath/${config.artifactName}")
         else Nil
       else Nil
 
@@ -302,7 +306,7 @@ private[scalanative] object LLVM {
 
       try {
         buildTargetLinkOpts.foreach(add)
-        flto.foreach(add)
+        flto().foreach(add)
         debugFlags.foreach(add)
         platformFlags.foreach(add)
         linkNameFlags.foreach(add)
@@ -394,14 +398,18 @@ private[scalanative] object LLVM {
    *    the source file
    *  @param out
    *    the object file
+   *  @param configChanged
+   *    whether the compilation config changed since the last build
    *  @return
    *    true if it needs compiling false otherwise.
    */
-  @inline private def needsCompiling(in: Path, out: Path)(implicit
-      config: Config
+  @inline private def needsCompiling(
+      in: Path,
+      out: Path,
+      configChanged: Boolean
   ): Boolean = {
     in.toFile().lastModified() > out.toFile().lastModified() ||
-    Build.userConfigHasChanged(config)
+    configChanged
   }
 
   /** Looks at all the object files to see if one is newer than the output
@@ -422,11 +430,37 @@ private[scalanative] object LLVM {
     inmax > outmax
   }
 
-  private def flto(implicit config: Config): Seq[String] =
+  /** DWARF debug sections embedded in the binary (PE or ELF), used by stack
+   *  traces.
+   */
+  private def sourceLevelDebugFlags(implicit config: Config): Seq[String] =
+    if (config.compilerConfig.sourceLevelDebuggingConfig.enabled) {
+      // newer LLVM defaults to DWARFv5 on some targets; runtime supports only v4 for now
+      Seq("-gdwarf-4")
+    } else if (config.targetsWindows) {
+      // CodeView/PDB symbols are needed for DbgHelp stack traces even when
+      // source-level debugging (and embedded DWARF) is disabled.
+      Seq("-g")
+    } else Nil
+
+  /** LTO flags for compiling `compiledFile`, or for linking if `None`. */
+  private def flto(compiledFile: Option[String] = None)(implicit
+      config: Config,
+      analysis: ReachabilityAnalysis.Result
+  ): Seq[String] = {
+    def isNativeSource = compiledFile.exists(!_.endsWith(llExt))
+    def usesContinuations = analysis.preprocessorDefinitions
+      .exists(_.name.startsWith("__SCALANATIVE_DELIMCC_"))
     config.compilerConfig.lto match {
       case LTO.None => Seq.empty
-      case lto      => Seq(s"-flto=${lto.name}")
+      // Inlined C/C++ could reuse a TLS address across a continuation suspend,
+      // reading the old carrier's state after a virtual thread migrates.
+      case _
+          if isNativeSource && config.compilerConfig.multithreadingSupport && usesContinuations =>
+        Seq("-fno-lto")
+      case lto => Seq(s"-flto=${lto.name}")
     }
+  }
 
   private def sanitizer(implicit config: Config): Seq[String] =
     config.compilerConfig.sanitizer match {
@@ -473,9 +507,7 @@ private[scalanative] object LLVM {
     languageStandard ++ options ++ exceptionsHandling
   }
 
-  private def cOptions(
-      analysis: ReachabilityAnalysis.Result
-  )(implicit config: Config): Seq[String] = {
+  private def cOptions(implicit config: Config): Seq[String] = {
 
     val options = config.compilerConfig.cOptions
 
@@ -484,10 +516,8 @@ private[scalanative] object LLVM {
       if (!hasStdFlag) List(defaultCStd)
       else Nil
     }
-    val exceptionHandling =
-      if (isCppRuntimeRequired(config, analysis))
-        List("-fexceptions", "-funwind-tables")
-      else Nil
+    // Prevent LTO from inferring nounwind for C exception handlers (#4190).
+    val exceptionHandling = List("-fexceptions", "-funwind-tables")
 
     languageStandard ++ options ++ exceptionHandling
   }
@@ -524,7 +554,7 @@ private[scalanative] object LLVM {
       case BuildTarget.LibraryStatic =>
         optionalPICflag ++ Seq("--emit-static-lib")
       case BuildTarget.LibraryDynamic =>
-        val libFlag = if (config.targetsMac) "-dynamiclib" else "-shared"
+        val libFlag = if (config.targetsApple) "-dynamiclib" else "-shared"
         Seq(libFlag) ++ optionalPICflag ++ optRdynamic
     }
   }

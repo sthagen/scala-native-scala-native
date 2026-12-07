@@ -64,19 +64,22 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
   }
 
   private def enterMonitor(thread: Thread, threadId: ThreadId) = {
-    import NativeThread._
-    currentNativeThread.state = State.WaitingOnMonitorEnter
+    // External adoption briefly runs with null NativeThread TLS while Thread.currentThread falls back to MainThread.
+    // Never treat thin-lock ownership as recursive in that window.
+    val native = NativeThread.currentNativeThread
     val current = lockWord
     if (current.isInflated) current.getObjectMonitor.enter(thread)
     else {
-      if (threadId == current.threadId) {
+      if (native != null && threadId == current.threadId) {
         if (current.recursionCount < ThinMonitorMaxRecursion) {
           // No need for atomic operation since we already obtain the lock
           storeRawPtr(lockWordRef, current.withIncreasedRecursion)
-        } else inflate(thread)
-      } else lockAndInflate(thread, threadId)
+        } else {
+          // inflate counts the earlier entries; add this one
+          inflate(thread).enter(thread)
+        }
+      } else waitingOnMonitorEnter(lockAndInflate(thread, threadId))
     }
-    currentNativeThread.state = State.Running
   }
 
   @inline def exit(obj: Object): Unit = {
@@ -85,17 +88,40 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
 
     val threadId = getThreadId(thread)
     val current = lockWord
-    val lockedOnce = lockedWithThreadId(threadId)
-    if (current == lockedOnce)
+    if (current == lockedWithThreadId(threadId))
       atomic_store_intptr(
         lockWordRef,
         castIntToRawPtr(0),
         memory_order_release
       )
-    else if (current.isUnlocked) () // can happen only on the main thread
-    else if (current.isInflated) current.getObjectMonitor.exit(thread)
-    else storeRawPtr(lockWordRef, current.withDecresedRecursion)
+    else exitSlowPath(thread, threadId, current)
   }
+
+  // Kept out of line so every synchronized exit site only carries the fast path.
+  @noinline private def exitSlowPath(
+      thread: Thread,
+      threadId: ThreadId,
+      current: LockWord
+  ): Unit =
+    if (current.isUnlocked) () // can happen only on the main thread
+    else if (current.isInflated) current.getObjectMonitor.exit(thread)
+    else if (current.recursionCount == 0 && current.isContended &&
+        current.threadId == threadId) {
+      // A contender flagged the thin lock: inflate so it can queue on the
+      // monitor. If inflating fails (e.g. OOM) release the thin lock anyway,
+      // contenders then acquire it with tryLock.
+      var monitor: ObjectMonitor = null
+      try monitor = inflate(thread)
+      finally {
+        if (monitor == null && !lockWord.isInflated)
+          atomic_store_intptr(
+            lockWordRef,
+            castIntToRawPtr(0),
+            memory_order_release
+          )
+      }
+      monitor.exit(thread)
+    } else storeRawPtr(lockWordRef, current.withDecresedRecursion)
 
   @alwaysinline def isLockedBy(thread: Thread): Boolean = {
     val current = lockWord
@@ -163,6 +189,21 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
     )
   }
 
+  // Ask the thin lock owner to inflate on exit; a racing plain store by the
+  // owner may drop the flag, so callers retry it on every poll.
+  @inline private def requestInflation(): Unit = {
+    val current = lockWord
+    if (!current.isUnlocked && !current.isInflated && !current.isContended) {
+      val expected = stackalloc[RawPtr]()
+      storeRawPtr(expected, current.value)
+      atomic_compare_exchange_intptr(
+        lockWordRef,
+        expected,
+        current.withContended
+      )
+    }
+  }
+
   // Monitor is currently locked by other thread. Wait until getting over ownership
   // of this object and transform LockWord to use HeavyWeight monitor
   @inline private def lockAndInflate(
@@ -176,6 +217,7 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
       def MaxSleepNanos = 128000
       if (!tryLock(threadId) && !lockWord.isInflated) {
         if (yields > 8) {
+          requestInflation()
           thread match {
             case vt: VirtualThread =>
               // Avoid pinning a carrier while contending on a thin monitor.
@@ -183,7 +225,9 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
               Thread.`yield`()
               waitForOwnership(yields, backoffNanos)
             case _ =>
-              NativeThread.currentNativeThread.sleepNanos(backoffNanos)
+              val native = NativeThread.currentNativeThread
+              if (native != null) native.sleepNanos(backoffNanos)
+              else Thread.`yield`()
               waitForOwnership(
                 yields,
                 backoffNanos = (backoffNanos * 3 / 2).min(MaxSleepNanos)
@@ -204,6 +248,15 @@ private[runtime] final class BasicMonitor(val lockWordRef: RawPtr)
   }
 
   @inline private def inflate(thread: Thread): ObjectMonitor = {
+    // Preserve the RawPtr value-class ABI used by existing getMonitor callers.
+    val obj = castRawPtrToObject(
+      elemRawPtr(lockWordRef, -MemoryLayout.Object.LockWordOffset)
+    )
+    // A static object, such as a class, a string literal or its backing
+    // array, only reaches its monitor through its lock word: register it as
+    // a root. Heap objects are ignored.
+    StaticRoots.registerObject(castObjectToRawPtr(obj))
+
     val objectMonitor = new ObjectMonitor()
     objectMonitor.enter(thread)
     // Increment recursion by basic lock recursion count if present

@@ -40,6 +40,11 @@ private[linker] class Reach(
   )
   private val delayedMethods = mutable.Set.empty[DelayedMethod]
 
+  // See LinkedEnums
+  private val enumClasses = mutable.Set.empty[nir.Global.Top]
+  private val pendingEnumClasses = mutable.Queue.empty[nir.Global.Top]
+  private var enumValuesRequested = false
+
   if (injects.nonEmpty) {
     injects.groupBy(_.name.top).foreach {
       case (owner, defns) =>
@@ -70,12 +75,29 @@ private[linker] class Reach(
 
   def result(): ReachabilityAnalysis = {
     cleanup()
+    orderFieldsByDeclaration()
 
+    // Drop nulls from reachUnavailable. Fields of classes follow their
+    // ordered members: relinking takes the field order from this sequence.
     val defns = mutable.UnrolledBuffer.empty[nir.Defn]
     defns.sizeHint(done.size)
-    // drop the null values that have been introduced
-    // in reachUnavailable
-    done.valuesIterator.filter(_ != null).foreach(defns += _)
+    def isClassField(defn: nir.Defn) = defn match {
+      case _: nir.Defn.Var | _: nir.Defn.Const =>
+        infos.get(defn.name.top).exists(_.isInstanceOf[Class])
+      case _ => false
+    }
+    done.valuesIterator.foreach { defn =>
+      if (defn != null && !isClassField(defn)) defns += defn
+    }
+    infos.valuesIterator.foreach {
+      case cls: Class =>
+        cls.members.foreach {
+          case fld: Field =>
+            done.get(fld.name).filter(_ != null).foreach(defns += _)
+          case _ => ()
+        }
+      case _ => ()
+    }
 
     if (unreachable.isEmpty && unsupported.isEmpty)
       new ReachabilityAnalysis.Result(
@@ -83,10 +105,10 @@ private[linker] class Reach(
         entries = (entries ++ exports.toSeq).distinct,
         links = links.toSeq,
         linkCppRuntime = linkCppRuntime,
-        preprocessorDefinitions = preprocessorDefinitions.toSeq,
+        preprocessorDefinitions = preprocessorDefinitions.toSeq.sortBy(_.name),
         defns = defns.toSeq,
-        dynsigs = dynsigs.toSeq,
-        dynimpls = dynimpls.toSeq,
+        dynsigs = dynsigs.toSeq.sortBy(_.mangle),
+        dynimpls = dynimpls.toSeq.sorted(nir.Global.globalOrdering),
         resolvedVals = resolvedNirValues,
         foundServiceProviders = foundServiceProviders
       )
@@ -98,6 +120,32 @@ private[linker] class Reach(
         foundServiceProviders = foundServiceProviders
       )
   }
+
+  // Fields are added in reach order, which follows hash-ordered collections
+  // and differs between linker builds; the layout needs declaration order.
+  private def orderFieldsByDeclaration(): Unit =
+    infos.valuesIterator.foreach {
+      case cls: Class =>
+        val fields = cls.members.collect { case fld: Field => fld }
+        if (fields.size > 1) {
+          val declared = loader
+            .load(cls.name)
+            .getOrElse(injects.filter(_.name.top == cls.name))
+            .iterator
+            .collect {
+              case defn @ (_: nir.Defn.Var | _: nir.Defn.Const) => defn.name
+            }
+            .zipWithIndex
+            .toMap
+          val others = cls.members.filterNot(_.isInstanceOf[Field])
+          cls.members.clear()
+          cls.members ++= others
+          cls.members ++= fields.sortBy(fld =>
+            declared.getOrElse(fld.name, Int.MaxValue)
+          )
+        }
+      case _ => ()
+    }
 
   def cleanup(): Unit = {
     // Remove all unreachable methods from the
@@ -156,13 +204,35 @@ private[linker] class Reach(
   }
 
   def process(): Unit =
-    while (todo.nonEmpty) {
-      val name = todo.head
-      todo = todo.tail
-      if (!done.contains(name)) {
-        reachDefn(name)
+    while (todo.nonEmpty || pendingEnumClasses.nonEmpty) {
+      if (todo.isEmpty) reachEnumValues(pendingEnumClasses.dequeue())
+      else {
+        val name = todo.head
+        todo = todo.tail
+        if (!done.contains(name)) {
+          reachDefn(name)
+        }
       }
     }
+
+  private def onEnumClass(name: nir.Global.Top): Unit =
+    if (enumClasses.add(name) && enumValuesRequested)
+      pendingEnumClasses.enqueue(name)
+
+  private def onEnumValuesRequested(): Unit =
+    if (!enumValuesRequested) {
+      enumValuesRequested = true
+      pendingEnumClasses ++= enumClasses
+    }
+
+  private def reachEnumValues(cls: nir.Global.Top): Unit = {
+    implicit val pos: nir.SourcePosition = nir.SourcePosition.NoPosition
+    val values = LinkedEnums.valuesMethod(cls)
+    lookup(values, ignoreIfUnavailable = true).foreach { _ =>
+      reachOp(nir.Op.Module(values.owner.top))
+      reachGlobal(values)
+    }
+  }
 
   @tailrec
   final def processDelayed(): Unit = {
@@ -292,11 +362,12 @@ private[linker] class Reach(
 
   def reachExported(name: nir.Global.Top): Unit = {
     def isExported(defn: nir.Defn) = defn match {
-      case nir.Defn.Define(attrs, nir.Global.Member(_, sig), _, _, _) =>
+      case defn @ nir.Defn.Define(attrs, nir.Global.Member(_, sig), _, _, _) =>
         // Exclude externForwarder generated by CFuncPtr.fromScalaFunction
         // These need to assigned to variable to be reachable
         (sig.isExtern || attrs.isExtern) &&
-          sig != Reach.ExternForwarderSig
+          sig != Reach.ExternForwarderSig &&
+          !defn.isExternRedirect
       case _ => false
     }
 
@@ -636,6 +707,7 @@ private[linker] class Reach(
     reachAttrs(attrs)
     reachType(ty)
     reachInsts(insts)
+    if (LinkedEnums.isLookup(name)) onEnumValuesRequested()
   }
 
   def reachTrait(defn: nir.Defn.Trait): Unit = {
@@ -660,6 +732,7 @@ private[linker] class Reach(
     )
     reachAttrs(attrs)
     reachExported(name)
+    if (parent.contains(LinkedEnums.EnumClass)) onEnumClass(name)
   }
 
   def reachModule(defn: nir.Defn.Module): Unit = {
@@ -804,7 +877,13 @@ private[linker] class Reach(
 
     case nir.Op.Classalloc(n, zoneHandle) =>
       classInfo(n).foreach(reachAllocation)
-      zoneHandle.foreach(reachVal)
+      zoneHandle.foreach { zone =>
+        reachVal(zone)
+        // Lowered to a call of SafeZone.allocImpl on the zone. Nothing else
+        // may refer to the method of the class of the zone when the optimizer
+        // has found that class out.
+        reachMethodTargets(zone.ty, codegen.Lower.safeZoneAllocImpl.sig)
+      }
     case nir.Op.Fieldload(ty, v, n) =>
       reachType(ty)
       reachVal(v)
@@ -880,6 +959,26 @@ private[linker] class Reach(
         ()
     }
 
+  // Every allocated class a virtual call may dispatch to must respond to it
+  final def checkIncompleteTargets(): Unit = {
+    infos.valuesIterator.foreach {
+      case scope: ScopeInfo if scope.calls.nonEmpty =>
+        val calls = scope match {
+          case cls: Class => scope.calls.filter(cls.resolve(_).isEmpty)
+          case trt: Trait => scope.calls.filterNot(trt.responds.contains)
+        }
+        calls.foreach { sig =>
+          val candidates = scope match {
+            case cls: Class => Iterator.single(cls) ++ cls.subclasses
+            case _          => scope.implementors.iterator
+          }
+          if (candidates.exists(c => c.allocated && c.resolve(sig).isEmpty))
+            addMissing(scope.name.member(sig))
+        }
+      case _ => ()
+    }
+  }
+
   def reachMethodTargets(ty: nir.Type, sig: nir.Sig)(implicit
       srcPosition: nir.SourcePosition
   ): Unit =
@@ -890,12 +989,12 @@ private[linker] class Reach(
         scopeInfo(name).foreach { scope =>
           if (!scope.calls.contains(sig)) {
             scope.calls += sig
+            track(name.member(sig))
             val targets = scope.targets(sig)
             if (targets.nonEmpty) targets.foreach(reachGlobal)
             else {
               // At this stage we cannot tell if method target is not defined or not yet reached
               // We're delaying resolving targets to the end of Reach phase to check if this method is never defined in NIR
-              track(name.member(sig))
               delayedMethods += DelayedMethod(name, sig, srcPosition)
             }
           }
@@ -1183,6 +1282,7 @@ private[scalanative] object Reach {
     val reachability = new Reach(config, entries, loader)
     reachability.process()
     reachability.processDelayed()
+    reachability.checkIncompleteTargets()
     reachability.result()
   }
 

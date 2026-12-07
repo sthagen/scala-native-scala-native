@@ -5,7 +5,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.{lang => jl, util => ju}
 
 import scala.annotation.nowarn
-import scala.concurrent.duration._
 
 import scala.scalanative.annotation.alwaysinline
 import scala.scalanative.concurrent.NativeExecutionContext
@@ -23,8 +22,36 @@ trait NativeThread {
 
   def stackSize: Int
   def companion: NativeThread.Companion
+  protected def isExternalThread: Boolean = false
 
   private[runtime] var isFillingStackTrace: scala.Boolean = false
+  private[runtime] var carrierCompensationSuppressed: scala.Boolean = false
+
+  /** Disable compensation on the caller while runtime locks are held. This
+   *  avoids lock cycles when compensation unparks another carrier.
+   */
+  @alwaysinline
+  protected final def withoutCarrierCompensation[T](body: => T): T = {
+    val caller = NativeThread.currentNativeThread
+    if (caller == null) body
+    else {
+      val previous = caller.carrierCompensationSuppressed
+      caller.carrierCompensationSuppressed = true
+      try body
+      finally caller.carrierCompensationSuppressed = previous
+    }
+  }
+
+  /** Start compensation before entering a blocking region whose runtime locks
+   *  must not be held when compensation runs. Suppress nested compensation and
+   *  finish only after the body has released its locks.
+   */
+  @alwaysinline
+  protected final def withCarrierCompensation[T](body: => T): T =
+    Blocker {
+      withoutCarrierCompensation(body)
+    }
+
   @volatile private var _state: State = State.New
   def state: State = _state
   protected[runtime] def state_=(newState: State): Unit = _state match {
@@ -32,14 +59,31 @@ trait NativeThread {
     case _                => _state = newState
   }
 
+  /** Runs `body` in `newState`, then restores the previous state. Nested
+   *  monitor enters, parks and sleeps must not clear `WaitingOnMonitorEnter`,
+   *  so it is kept while `body` runs. `body` must not unmount a virtual thread:
+   *  the state is restored on this carrier.
+   */
+  @alwaysinline
+  protected[runtime] final def withState[T](newState: State)(body: => T): T = {
+    val previous = _state
+    if (previous ne State.WaitingOnMonitorEnter) state = newState
+    try body
+    finally state = previous
+  }
+
   if (isMainThread) {
     TLS.assignCurrentThread(thread, this)
     state = State.Running
   } else if (isMultithreadingEnabled) {
-    Registry.add(this)
+    if (!isExternalThread) Registry.add(this)
   }
 
   protected def park(time: Long, isAbsolute: Boolean): Unit
+
+  /** Must not enter any monitor: monitor exit unparks its successor, so a
+   *  monitor taken here recurses through each contended successor in turn.
+   */
   def unpark(): Unit
   def sleep(millis: Long): Unit
   def sleepNanos(nanos: Int): Unit
@@ -51,18 +95,25 @@ trait NativeThread {
     if (isMultithreadingEnabled) park(0, isAbsolute = false)
     else NativeExecutionContext.queueInternal.helpComplete()
 
+  // Without multithreading, parking runs queued tasks. No `Duration` here:
+  // initializing it reaches regular expressions and `BigDecimal`.
   @alwaysinline
   final def parkNanos(nanos: Long): Unit = if (nanos > 0) {
     if (isMultithreadingEnabled) park(nanos, isAbsolute = false)
-    else NativeExecutionContext.queueInternal.stealWork(nanos.nanos)
+    else NativeExecutionContext.queueInternal.stealWorkNanos(nanos)
   }
 
   @alwaysinline
   final def parkUntil(deadlineEpoch: scala.Long): Unit =
     if (isMultithreadingEnabled) park(deadlineEpoch, isAbsolute = true)
     else {
-      val timeout = (deadlineEpoch - System.currentTimeMillis()).millis
-      NativeExecutionContext.queueInternal.stealWork(timeout)
+      val timeout = deadlineEpoch - System.currentTimeMillis()
+      // The range that a FiniteDuration of milliseconds accepts
+      require(
+        timeout >= -MaxDurationMillis && timeout <= MaxDurationMillis,
+        "Duration is limited to +-(2^63-1)ns (ca. 292 years)"
+      )
+      NativeExecutionContext.queueInternal.stealWorkMillis(timeout)
     }
 
   @alwaysinline
@@ -124,6 +175,7 @@ private object ThreadStackSize {
 
 object NativeThread {
   private def MainThreadId = 0L
+  private final val MaxDurationMillis = Long.MaxValue / 1000000L
 
   def calculateStackSize(
       userDefinedStackSize: Long,
@@ -157,6 +209,47 @@ object NativeThread {
     TLS.assignCurrentThread(thread, currentNativeThread)
   }
   @alwaysinline def currentNativeThread: NativeThread = TLS.currentNativeThread
+
+  /** True inside a Scala callback entered from native code; a VT must not
+   *  unmount there.
+   */
+  @alwaysinline def isInsideNativeCallback: Boolean =
+    isMultithreadingEnabled && TLS.inManagedScope() != 0
+
+  // Adoption is called only after the C attachment layer has admitted the
+  // current OS thread. It creates no OS worker and installs no stack guards.
+  def bindExternalThread(nativeThread: NativeThread): Unit = {
+    TLS.assignCurrentThread(nativeThread.thread, nativeThread)
+    nativeThread.state = State.Running
+    if (isMultithreadingEnabled) Registry.add(nativeThread)
+  }
+
+  /** Publish a unique Java Thread in TLS before its NativeThread exists.
+   *
+   *  External adopters otherwise fall back to MainThread for
+   *  `Thread.currentThread`, so concurrent thin-monitor ownership would
+   *  collide. Pair with [[clearProvisionalExternalThread]] if adoption fails
+   *  before [[bindExternalThread]].
+   */
+  def bindProvisionalExternalThread(thread: Thread): Unit =
+    TLS.assignCurrentThread(thread, null)
+
+  def clearProvisionalExternalThread(): Unit =
+    TLS.assignCurrentThread(null, null)
+
+  @nowarn("msg=Catching Throwable")
+  def releaseExternalThread(nativeThread: NativeThread): Int =
+    try {
+      val thread = nativeThread.thread
+      thread.synchronized {
+        nativeThread.onTermination()
+        nativeThread.state = State.Terminated
+        thread.notifyAll()
+      }
+      0
+    } catch {
+      case _: jl.Throwable => 1
+    }
 
   def onSpinWait(): Unit = LLVMIntrinsics.`llvm.donothing`
 
@@ -212,6 +305,7 @@ object NativeThread {
 
   @noinline
   @exported("scalanative_NativeThread_start")
+  @nowarn("msg=Catching Throwable")
   private[runtime] def threadEntryPoint(nativeThread: NativeThread): RawPtr = {
     import nativeThread.thread
     val stackBottom = Intrinsics.stackalloc[Int]()
@@ -271,6 +365,9 @@ object NativeThread {
         stackSize: Int, // ignored if main thread
         isMainThread: Boolean
     ): Unit = extern
+
+    @name("scalanative_in_managed_scope")
+    def inManagedScope(): Int = extern
 
     @name("scalanative_currentThreadInfo")
     private[runtime] def currentThreadInfo(): Ptr[ThreadInfo] = extern

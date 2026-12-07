@@ -1,5 +1,6 @@
 package org.scalanative.testsuite.utils
 
+import java.nio.file.{Files => JFiles, Path}
 import java.util.Locale
 
 import scala.scalanative.buildinfo.ScalaNativeBuildInfo
@@ -44,8 +45,43 @@ object Platform {
   final val isOpenBSD = osNameProp.equals("OpenBSD")
   final val isNetBSD = osNameProp.equals("NetBSD")
   final val isLinux = osNameProp.toLowerCase.contains("linux")
+  final val isAndroid = false
   final val isMacOs = osNameProp.toLowerCase.contains("mac")
+  final val isApple = isMacOs
+  final val isAppleEmbedded = false
+  final val isAppleSimulator = false
   final val isWindows = osNameProp.toLowerCase.startsWith("windows")
+
+  /** True when the current process can create symbolic links. */
+  lazy val canCreateSymbolicLinks: Boolean =
+    probeCanCreateSymbolicLinks(isWindows)
+
+  private def probeCanCreateSymbolicLinks(isWindows: Boolean): Boolean = {
+    if (!isWindows) true
+    else {
+      var dir: Path = null
+      try {
+        dir = JFiles.createTempDirectory("scala-native-symlink-probe-")
+        val target = dir.resolve("target")
+        val link = dir.resolve("link")
+        JFiles.createFile(target)
+        JFiles.createSymbolicLink(link, target)
+        JFiles.isSymbolicLink(link)
+      } catch {
+        case _: Exception => false
+      } finally {
+        if (dir != null) {
+          try {
+            JFiles.deleteIfExists(dir.resolve("link"))
+            JFiles.deleteIfExists(dir.resolve("target"))
+            JFiles.deleteIfExists(dir)
+          } catch {
+            case _: Exception => ()
+          }
+        }
+      }
+    }
+  }
 
   private val osArch = System.getProperty("os.arch").toLowerCase(Locale.ROOT)
   final val isArm64 = {
@@ -59,4 +95,17 @@ object Platform {
   final val isMultithreadingEnabled = true
   final val supportsVirtualThreads = jdkVersion >= 19
   final val isWeakReferenceSupported = true
+
+  def withDefaultLocale[T](languageTag: String)(body: => T): T = {
+    val saved = Locale.getDefault()
+    val savedFormat = Locale.getDefault(Locale.Category.FORMAT)
+    val savedDisplay = Locale.getDefault(Locale.Category.DISPLAY)
+    Locale.setDefault(Locale.forLanguageTag(languageTag))
+    try body
+    finally {
+      Locale.setDefault(saved)
+      Locale.setDefault(Locale.Category.FORMAT, savedFormat)
+      Locale.setDefault(Locale.Category.DISPLAY, savedDisplay)
+    }
+  }
 }

@@ -168,11 +168,12 @@ object Build {
   )(implicit ec: ExecutionContext): Future[Seq[Path]] =
     config.logger.timeAsync("Compiling to native code") {
       // compile generated LLVM IR
+      val configChanged = userConfigHasChanged(config)
       val compileGeneratedIR = Future
         .sequence {
           irGenerators.map(irGenerator =>
             irGenerator.flatMap(generatedIR =>
-              LLVM.compile(config, analysis, generatedIR)
+              LLVM.compile(config, analysis, generatedIR, configChanged, Nil)
             )
           )
         }
@@ -244,7 +245,7 @@ object Build {
   /** Links the DWARF debug information found in the object files. */
   private def postProcess(config: Config, artifact: Path): Path =
     config.logger.time("Postprocessing") {
-      if (config.targetsMac && config.compilerConfig.sourceLevelDebuggingConfig.generateFunctionSourcePositions) {
+      if (config.targetsApple && config.compilerConfig.sourceLevelDebuggingConfig.generateFunctionSourcePositions) {
         LLVM.dsymutil(config, artifact)
       }
       artifact
@@ -258,8 +259,13 @@ object Build {
     // - the output native binary ('s mtime)
     // Since the NIR code is shipped in jars, we should be able to detect the changes in NIRs.
     // One thing we miss is, we cannot detect changes in c libraries somewhere in `/usr/lib`.
+    // - settings of the garbage collector and unwind info in the environment of the build
+    // - the toolchain version
     (
+      nir.Versions.current,
       config,
+      GarbageCollectorConfig.Settings.resolve(config.compilerConfig).values,
+      Discover.compactUnwindOptOut,
       config.classPath.map(getLastModifiedChild(_)),
       getLastModified(config.artifactPath)
     ).hashCode()
@@ -318,14 +324,26 @@ object Build {
 
   private[scalanative] final val userConfigHashFile = "userConfigHash"
 
+  /* Includes the settings of the garbage collector and unwind info taken from
+   * the environment of the build, which are built into the program like the
+   * ones of the config, and the toolchain version, whose code generation may
+   * differ for the same definitions.
+   */
+  private def userConfigHash(config: Config): String = (
+    nir.Versions.current,
+    config.compilerConfig,
+    GarbageCollectorConfig.Settings.resolve(config.compilerConfig).values,
+    Discover.compactUnwindOptOut
+  ).##.toString()
+
   private[scalanative] def userConfigHasChanged(config: Config): Boolean =
     IO.readFully(config.workDir.resolve(userConfigHashFile))
-      .forall(_.trim() != config.compilerConfig.##.toString())
+      .forall(_.trim() != userConfigHash(config))
 
   private[scalanative] def dumpUserConfigHash(config: Config): Unit =
     IO.write(
       path = config.workDir.resolve(userConfigHashFile),
-      content = config.compilerConfig.##.toString()
+      content = userConfigHash(config)
     )
 
   private def await[T](

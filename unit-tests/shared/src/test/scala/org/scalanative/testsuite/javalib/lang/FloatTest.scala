@@ -333,6 +333,35 @@ class FloatTest {
     assertTrue("a34", Float.parseFloat("-0x1.8eae14p6") == -99.67f)
   }
 
+  // Expected values checked against the JVM (issue #5349)
+  @Test def parseFloatAcceptsJavaFloatingLiterals(): Unit = {
+    for ((s, expected) <- DoubleTest.acceptedFloatingLiterals) {
+      assertEquals(
+        "parseFloat(\"" + s + "\")",
+        expected.toFloat,
+        Float.parseFloat(s),
+        0.0f
+      )
+      assertEquals(
+        "valueOf(\"" + s + "\")",
+        expected.toFloat,
+        Float.valueOf(s).floatValue(),
+        0.0f
+      )
+    }
+    assertEquals(171.80443f, Float.parseFloat("0xAbC.dEfp-4F"), 0.0f)
+  }
+
+  @Test def parseFloatRejectsNonJavaSyntax(): Unit = {
+    for (s <- DoubleTest.rejectedFloatingLiterals) {
+      assertThrows(
+        "parseFloat(\"" + s + "\")",
+        classOf[NumberFormatException],
+        Float.parseFloat(s)
+      )
+    }
+  }
+
   // scala.Float passes -0.0F without change. j.l.Double forced to +0.0.
   private def assertF2sEquals(expected: String, f: scala.Float): Unit = {
     val result = f.toString
@@ -421,7 +450,7 @@ class FloatTest {
     val x = 0.0f
     assertTrue("Negated value is equal to zero", 0.0f == -0.0f)
     assertFalse("Can distinguish negated zero", 0.0f.equals(-0.0f))
-    assertTrue("negate zero", -0.0f.equals(-x))
+    assertTrue("negate zero", (-0.0f).equals(-x))
     assertTrue("negate minus zero", 0.0f.equals(-(-x)))
 
     assertEquals(
@@ -448,6 +477,55 @@ class FloatTest {
       scala.Float.PositiveInfinity,
       -scala.Float.NegativeInfinity,
       delta
+    )
+  }
+
+  // Issue 3982
+  @Test def IEEE_NegativeZeroInDeprecatedConstructor(): Unit = {
+    /* Direct constructor Float(d) was deprecated in Java 9 but
+     * should be correct until it is eventually deleted by Java.
+     *
+     * Tangentially tests: divideByNegativeZeroIsNegativeInfinity()
+     */
+
+    val negZeroByValueOf = Float.valueOf(-0.0f)
+    assertTrue(
+      "Expected negZero by valueOf to be jl.Float.NEGATIVE_INFINITY",
+      1.0 / negZeroByValueOf == Float.NEGATIVE_INFINITY
+    )
+
+    val negZeroByConstructor_1 = new Float(Float.valueOf(-0.0f))
+    assertTrue(
+      "Expected negZero by constructor_1 to be jl.Float.NEGATIVE_INFINITY",
+      1.0 / negZeroByConstructor_1 == Float.NEGATIVE_INFINITY
+    )
+
+    val negZeroByConstructor_2 = new Float(-0.0f)
+    assertTrue(
+      "Expected negZero by constructor_2 to be jl.Double.NEGATIVE_INFINITY",
+      1.0 / negZeroByConstructor_2 == Float.NEGATIVE_INFINITY
+    )
+  }
+
+  // Check that proper negative zeros are created, even in Release-fast mode.
+
+  val negZeroF = Float.valueOf(-0.0f)
+  val posZeroF = Float.valueOf(+0.0f)
+
+  // Issue 3986, part 1 of 2
+  @Test def validateIEEE754ClassLevelNegativeZeros(): Unit = {
+    assertTrue(
+      s"Expected a jl.Float with value negative zero",
+      (1.0f / negZeroF) == Float.NEGATIVE_INFINITY
+    )
+  }
+
+  // Issue 3986, part 2 of 2
+  @Test def validateIEEE754LocalNegativeZero(): Unit = {
+    val localNegZeroF = Float.valueOf(-0.0f)
+    assertTrue(
+      s"Expected a local jl.Float with value negative zero",
+      (1.0f / localNegZeroF) == Float.NEGATIVE_INFINITY
     )
   }
 }

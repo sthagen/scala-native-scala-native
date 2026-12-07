@@ -25,6 +25,11 @@ private[scalanative] object NativeLib {
   /** Project Descriptor properties file: "scala-native.properties" */
   private val nativeProjectProps = s"${nativeCodeDir}.properties"
 
+  /** Hash of the config a native library was last compiled with, stored in its
+   *  unpacked directory.
+   */
+  private val compileConfigHashFile = "compileConfigHash"
+
   /** Compiles the native code from the library
    *
    *  @param config
@@ -43,9 +48,40 @@ private[scalanative] object NativeLib {
   )(implicit ec: ExecutionContext): Future[Seq[Path]] = {
     val destPath = unpackNativeCode(nativeLib)
     val paths = findNativePaths(destPath)
-    val projConfig = configureNativeLibrary(config, analysis, destPath)
-    Future.sequence {
-      paths.map(LLVM.compile(projConfig, analysis, _))
+    val nativeCodePath = destPath.resolve(nativeCodeDir)
+    val descriptor = loadDescriptor(nativeCodePath)
+    val projConfig =
+      configureNativeLibrary(config, analysis, nativeCodePath, descriptor)
+    val perFileOptions = descriptor.toSeq.flatMap(_.perFileOptions)
+    /* `projConfig` extends the user's config with flags derived from the
+     * linked program (e.g. `@define`s) and the environment, so it is
+     * compared against what this library was last compiled with rather
+     * than against the user config hash.
+     */
+    val configHash =
+      (projConfig.compilerConfig, perFileOptions.map(_.rule)).##.toString()
+    val configHashPath = destPath.resolve(compileConfigHashFile)
+    val configChanged =
+      IO.readFully(configHashPath).forall(_.trim() != configHash)
+    /* The objects are about to be overwritten with another config, so the
+     * stored hash must not authorize reusing them if this compilation fails.
+     * The new hash is written only once every object has been compiled.
+     */
+    if (configChanged) Files.deleteIfExists(configHashPath)
+    /* Wait for every compilation, even after one has failed, so that no
+     * object is still being written once the result is reported.
+     */
+    val compilations = paths.map { path =>
+      val fileOptions =
+        PerFileOptions.optionsFor(perFileOptions, nativeCodePath, path)
+      LLVM
+        .compile(projConfig, analysis, path, configChanged, fileOptions)
+        .transform(Success(_))
+    }
+    Future.sequence(compilations).map { results =>
+      val objects = results.map(_.get)
+      if (configChanged) IO.write(configHashPath, configHash)
+      objects
     }
   }
 
@@ -55,17 +91,19 @@ private[scalanative] object NativeLib {
    *    The configuration of the toolchain.
    *  @param linkerResult
    *    The results from the linker.
-   *  @param destPath
-   *    The unpacked location of the Scala Native nativelib.
+   *  @param nativeCodePath
+   *    The `scala-native` directory of the unpacked library.
+   *  @param descriptor
+   *    The library's descriptor, if any.
    *  @return
    *    The config for this native library.
    */
   private def configureNativeLibrary(
       initialConfig: Config,
       analysis: ReachabilityAnalysis.Result,
-      destPath: Path
+      nativeCodePath: Path,
+      descriptor: Option[Descriptor]
   ): Config = {
-    val nativeCodePath = destPath.resolve(nativeCodeDir)
 
     // Apply global configuraiton changes based on reachability analysis results
     def withAnalysisInfo(config: Config): Config = {
@@ -77,15 +115,7 @@ private[scalanative] object NativeLib {
 
     // Apply dependency specific configuration based on descriptor if found
     def withProjectDescriptor(config: Config): Config = {
-      findDescriptor(nativeCodePath).fold(config) { filepath =>
-        val descriptor = Descriptor.load(filepath) match {
-          case Success(v) => v
-          case Failure(e) =>
-            throw new BuildException(
-              s"Problem reading $nativeProjectProps: ${e.getMessage}"
-            )
-        }
-
+      descriptor.fold(config) { descriptor =>
         config.logger.debug(s"Compilation settings: ${descriptor.toString()}")
 
         val projectSettings = resolveDescriptorFlags(
@@ -106,6 +136,17 @@ private[scalanative] object NativeLib {
       .andThen(withProjectDescriptor)
       .apply(initialConfig)
   }
+
+  private def loadDescriptor(nativeCodePath: Path): Option[Descriptor] =
+    findDescriptor(nativeCodePath).map { filepath =>
+      Descriptor.load(filepath) match {
+        case Success(v) => v
+        case Failure(e) =>
+          throw new BuildException(
+            s"Problem reading $nativeProjectProps: ${e.getMessage}"
+          )
+      }
+    }
 
   private def resolveDescriptorFlags(
       desc: Descriptor,
@@ -138,9 +179,16 @@ private[scalanative] object NativeLib {
         val gcName = config.compilerConfig.gc.toString().toUpperCase()
         Seq(
           Some(s"-DSCALANATIVE_GC_${gcName}"),
+          // See gc/shared/GCHooks.h
+          if (config.compilerConfig.gc != GC.boehm) None
+          else Some("-DSCALANATIVE_GC_STOPS_THREADS_ANYWHERE"),
           if (!config.useTrapBasedGCYieldPoints) None
           else Some("-DSCALANATIVE_GC_USE_YIELDPOINT_TRAPS")
-        ).flatten
+        ).flatten ++
+          GarbageCollectorConfig.Settings
+            .resolve(config.compilerConfig)
+            .defines
+            .map("-D" + _)
       }
 
     linkDefines ++ defines ++ gcMaybeDefines ++ includePaths
